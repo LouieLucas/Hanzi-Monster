@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>兒童漢字筆順學習網頁</title>
     <!-- Tailwind CSS CDN -->
-    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="text/javascript" src="https://gc.kis.v2.scr.kaspersky-labs.com/FD126C42-EBFA-4E12-B309-BB3FDD723AC1/main.js?attr=4sMSYdVpIW7FQhaVEcj06bj3y_86g7gZY4r2QHU0Thq0JCuAFRvGC-wwEI3L2EaROd5o-hgCdfWd0ldEiRugzd3nsVVPKaIBL4GWELYYgK_UC1u8dRgqeeCFpVM48jvEJTFgF1QnuspIw0m2IBo-q7BScbob70hY_T2kriiGjOadvkcNkmddayjbTRuJu0ZIOahOqaLy2hHE98tXVXqcX7IcSZDjniPtdy2g_XpdhWfUPVUZPjoJ7VBaaYX6trUd8unBv6Z30NOOkfGZTVO9QY2Ux6cH0S5351kMRw9S2yff7bdQL4IsAlxIQ7_9sjHN" charset="UTF-8"></script><script src="https://cdn.tailwindcss.com"></script>
     <!-- Hanzi Writer CDN -->
     <script src="https://cdn.jsdelivr.net/npm/hanzi-writer@3.5/dist/hanzi-writer.min.js"></script>
     <!-- FontAwesome Icons -->
@@ -1225,6 +1225,9 @@
         let isPaused = false;
         let isAnimating = false;
         let challengeMistakes = 0;
+        let challengeSettledForRound = false;
+        let quizSessionId = 0;
+        const savingVaultChars = new Set();
 
         // 自由繪圖畫布變數
         let canvas = null;
@@ -1883,6 +1886,8 @@
 
             currentChar = char;
             challengeMistakes = 0;
+            challengeSettledForRound = false;
+            quizSessionId += 1;
             clearUserCanvas();
             const container = document.getElementById('character-target');
             container.innerHTML = '';
@@ -1910,6 +1915,7 @@
             if (grid) grid.classList.remove('grid-blink-once');
             container.innerHTML = '';
             const gridWidth = grid.clientWidth;
+            const currentSessionId = quizSessionId;
 
             try {
                 writer = HanziWriter.create('character-target', char, {
@@ -1946,25 +1952,31 @@
                     },
                     onComplete: function() {
                         if (currentTab === 'challenge') {
-                            const prevLv = vaultLevels.get(currentChar) || 0;
+                            if (challengeSettledForRound || currentSessionId !== quizSessionId) return;
+                            challengeSettledForRound = true;
+                            if (writer && typeof writer.cancelQuiz === 'function') {
+                                writer.cancelQuiz();
+                            }
+                            const targetChar = currentChar;
+                            const prevLv = vaultLevels.get(targetChar) || 0;
                             const nextLv = Math.min(MAX_CARD_LEVEL, prevLv + 1);
                             if (prevLv === 0) {
-                                updateFeedback(`恭喜!成功捕獲「${currentChar}」字怪獸 (LV.1)，已加入收藏!`, 'text-child-blue');
+                                updateFeedback(`恭喜!成功捕獲「${targetChar}」字怪獸 (LV.1)，已加入收藏!`, 'text-child-blue');
                             } else if (prevLv < MAX_CARD_LEVEL) {
-                                updateFeedback(`太棒了!「${currentChar}」字怪獸升上 LV.${nextLv} 啦!`, 'text-child-blue');
+                                updateFeedback(`太棒了!「${targetChar}」字怪獸升上 LV.${nextLv} 啦!`, 'text-child-blue');
                             } else {
-                                updateFeedback(`神威再現!「${currentChar}」字怪獸已達滿級 LV.${MAX_CARD_LEVEL}!`, 'text-child-blue');
+                                updateFeedback(`神威再現!「${targetChar}」字怪獸已達滿級 LV.${MAX_CARD_LEVEL}!`, 'text-child-blue');
                             }
-                            saveToVault(currentChar);
+                            saveToVault(targetChar);
                             if (window.trackEvent) {
-                                const mStats = getMonsterStats(currentChar);
+                                const mStats = getMonsterStats(targetChar);
                                 window.trackEvent('monster_capture', {
-                                    char: currentChar,
+                                    char: targetChar,
                                     level: nextLv,
                                     star: getCharStarRating(mStats.strokes)
                                 });
                             }
-                            speakCharacter(currentChar);
+                            speakCharacter(targetChar);
                             handleQuizSuccessEffects();
                         }
                     }
@@ -2221,24 +2233,30 @@
         // 成就字庫儲存與同步
         // 成就字庫儲存與同步（僅限正式 Google 登入會員寫入雲端，未登入訪客僅存於記憶體）
         async function saveToVault(char) {
-            unlockedVault.add(char);
-            const curLv = vaultLevels.get(char) || 0;
-            const nextLv = Math.min(MAX_CARD_LEVEL, curLv + 1);
-            vaultLevels.set(char, nextLv);
-            await ensureCharStrokeCounts([char]);
-            if (window.currentUser && !window.currentUser.isAnonymous && window.db) {
-                try {
-                    const userRef = window.doc(window.db, 'artifacts', window.appId, 'users', window.currentUser.uid, 'vault', 'data');
-                    const levelsObj = {};
-                    vaultLevels.forEach((lv, k) => { levelsObj[k] = lv; });
-                    await window.setDoc(userRef, {
-                        unlocked: Array.from(unlockedVault),
-                        levels: levelsObj
-                    }, { merge: true });
-                    await syncVaultLeaderboardRecord();
-                } catch(e) {
-                    console.log('Vault save error:', e);
+            if (!char || savingVaultChars.has(char)) return;
+            savingVaultChars.add(char);
+            try {
+                unlockedVault.add(char);
+                const curLv = vaultLevels.get(char) || 0;
+                const nextLv = Math.max(curLv, Math.min(MAX_CARD_LEVEL, curLv + 1));
+                vaultLevels.set(char, nextLv);
+                await ensureCharStrokeCounts([char]);
+                if (window.currentUser && !window.currentUser.isAnonymous && window.db) {
+                    try {
+                        const userRef = window.doc(window.db, 'artifacts', window.appId, 'users', window.currentUser.uid, 'vault', 'data');
+                        const levelsObj = {};
+                        vaultLevels.forEach((lv, k) => { levelsObj[k] = lv; });
+                        await window.setDoc(userRef, {
+                            unlocked: Array.from(unlockedVault),
+                            levels: levelsObj
+                        }, { merge: true });
+                        await syncVaultLeaderboardRecord();
+                    } catch(e) {
+                        console.log('Vault save error:', e);
+                    }
                 }
+            } finally {
+                savingVaultChars.delete(char);
             }
         }
 
@@ -2634,6 +2652,8 @@
         function clearAllContent() {
             currentChar = '';
             challengeMistakes = 0;
+            challengeSettledForRound = false;
+            quizSessionId += 1;
             document.getElementById('char-input').value = '';
             document.getElementById('character-target').innerHTML = '';
             const grid = document.getElementById('grid-container');
