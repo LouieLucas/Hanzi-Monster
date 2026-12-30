@@ -1,0 +1,3226 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>兒童漢字筆順學習網頁</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Hanzi Writer CDN -->
+    <script src="https://cdn.jsdelivr.net/npm/hanzi-writer@3.5/dist/hanzi-writer.min.js"></script>
+    <!-- FontAwesome Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <!-- Google Fonts: Playful font & LXGW WenKai TC (霞鶩文楷繁體) & Fredoka -->
+    <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@600;700&family=LXGW+WenKai+TC:wght@700&family=Mochiyom+Pop+One&family=Noto+Sans+TC:wght@500;700;900&display=swap" rel="stylesheet">
+    <!-- Tone.js for Web Audio SFX -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInWithCustomToken, signInAnonymously, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, arrayUnion, collection, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getAnalytics, logEvent, setUserProperties } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-analytics.js";
+
+        // Firebase Config (固定連線至您的專屬專案 hanzi-monster)
+        const appId = 'hanzi-monster';
+        const firebaseConfig = {
+            apiKey: "AIzaSyBKggsB8bwBq1s87mb8CPqVc8kXjw2LHaQ",
+            authDomain: "hanzi-monster.firebaseapp.com",
+            projectId: "hanzi-monster",
+            storageBucket: "hanzi-monster.firebasestorage.app",
+            messagingSenderId: "861966331471",
+            appId: "1:861966331471:web:1aaf29c914116c7f4e843a",
+            measurementId: "G-DKXR25LG95"
+        };
+
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+        const googleProvider = new GoogleAuthProvider();
+        let analytics = null;
+        try {
+            analytics = getAnalytics(app);
+        } catch (e) {
+            console.warn("Analytics init skipped:", e);
+        }
+
+        // 掛載 Firebase 實例與 Firestore 函式至全域，供遊戲核心腳本存取
+        window.appId = appId;
+        window.db = db;
+        window.auth = auth;
+        window.doc = doc;
+        window.getDoc = getDoc;
+        window.getDocs = getDocs;
+        window.setDoc = setDoc;
+        window.updateDoc = updateDoc;
+        window.arrayUnion = arrayUnion;
+        window.collection = collection;
+        window.onSnapshot = onSnapshot;
+
+        // 初始化身分驗證（避免重複呼叫，未登入時預設以匿名訪客模式啟動）
+        let authInitialized = false;
+        window.initAuth = async function() {
+            if (authInitialized) return;
+            authInitialized = true;
+            try {
+                if (!auth.currentUser) {
+                    await signInAnonymously(auth);
+                }
+            } catch (e) {
+                console.warn("Anonymous auth init skipped:", e);
+            }
+        };
+
+        // 統一安全的 GA4 事件追蹤與身分屬性設定工具
+        window.trackEvent = function(eventName, params = {}) {
+            try {
+                if (analytics) {
+                    logEvent(analytics, eventName, params);
+                }
+            } catch (e) {
+                console.warn("Analytics logEvent error:", e);
+            }
+        };
+        window.setAnalyticsUserType = function(userType) {
+            try {
+                if (analytics) {
+                    setUserProperties(analytics, { user_type: userType });
+                }
+            } catch (e) {
+                console.warn("Analytics setUserProperties error:", e);
+            }
+        };
+
+        // Google 帳號一鍵登入
+        window.loginWithGoogle = async function() {
+            if (window.trackEvent) window.trackEvent('click_login_btn');
+            try {
+                await signInWithPopup(auth, googleProvider);
+            } catch (error) {
+                console.warn("Google 登入錯誤:", error);
+                if (window.showAuthNotice) {
+                    window.showAuthNotice("⚠️ Google 登入未完成，請先開通帳號重新登入。");
+                }
+            }
+        };
+
+        // 登出並切回訪客匿名模式
+        window.logoutGoogle = async function() {
+            try {
+                await signOut(auth);
+                if (window.resetLocalUserVault) window.resetLocalUserVault();
+                await signInAnonymously(auth);
+            } catch (error) {
+                console.warn("登出錯誤:", error);
+            }
+        };
+
+        // =========================================================================
+        // 雲端白名單驗證（支援 super_admin 角色標記）與 PAYUNi 個人會員開通流程
+        // =========================================================================
+        // 一次性買斷方案金額（新台幣，200 元以內）
+        const UNIPAY_BUYOUT_PRICE = 199;
+        // Cloudflare Worker 後端網址（完成部署後填入，例如：https://hanzi-payuni.your-subdomain.workers.dev）
+        const UNIPAY_WORKER_BASE_URL = '';
+
+        let pendingWhitelistBypassUid = null;
+        let pendingOrderSubmitting = false;
+        let currentUserIsSuperAdmin = false;
+
+        function normalizeEmail(email) {
+            return String(email || '').trim().toLowerCase();
+        }
+
+        function isWhitelistRecordAllowed(data) {
+            if (!data) return false;
+            return (
+                data.status === 'active' ||
+                data.approved === true ||
+                data.allowed === true ||
+                data.whitelisted === true ||
+                data.role === 'super_admin' ||
+                data.plan === 'super_admin'
+            );
+        }
+
+        function isWhitelistRecordSuperAdmin(data) {
+            if (!data) return false;
+            return data.role === 'super_admin' || data.plan === 'super_admin';
+        }
+
+        window.isSuperAdminUser = function() {
+            return currentUserIsSuperAdmin === true;
+        };
+
+        // 檢查指定的 Google Email 是否已存在於 Firebase 白名單，並解析是否為 super_admin
+        async function checkEmailInWhitelist(email) {
+            const norm = normalizeEmail(email);
+            if (!norm) return { allowed: false, isSuperAdmin: false };
+            if (!window.db || !window.doc || !window.getDoc) return { allowed: false, isSuperAdmin: false };
+
+            try {
+                // 1. 以正規化 Email 為文件 ID 查詢白名單
+                const emailDocRef = window.doc(window.db, 'artifacts', window.appId, 'public', 'data', 'whitelist', norm);
+                const snap = await window.getDoc(emailDocRef);
+                if (snap.exists()) {
+                    const data = snap.data() || {};
+                    if (isWhitelistRecordAllowed(data)) {
+                        return { allowed: true, isSuperAdmin: isWhitelistRecordSuperAdmin(data) };
+                    }
+                }
+
+                // 2. 兼容集合內以 email 欄位記錄的白名單文件
+                if (window.collection && window.getDocs) {
+                    const colRef = window.collection(window.db, 'artifacts', window.appId, 'public', 'data', 'whitelist');
+                    const qSnap = await window.getDocs(colRef);
+                    let foundAllowed = false;
+                    let foundSuperAdmin = false;
+                    qSnap.forEach(d => {
+                        const item = d.data() || {};
+                        if (normalizeEmail(item.email) === norm && isWhitelistRecordAllowed(item)) {
+                            foundAllowed = true;
+                            if (isWhitelistRecordSuperAdmin(item)) {
+                                foundSuperAdmin = true;
+                            }
+                        }
+                    });
+                    if (foundAllowed) {
+                        return { allowed: true, isSuperAdmin: foundSuperAdmin };
+                    }
+                }
+            } catch (err) {
+                console.warn('查詢白名單失敗:', err);
+            }
+            return { allowed: false, isSuperAdmin: false };
+        }
+
+        window.openUnipayModal = function(prefillEmail = '') {
+            if (window.trackEvent) window.trackEvent('open_pay_modal', { prefilled: Boolean(prefillEmail) });
+            const modal = document.getElementById('unipay-modal');
+            const input = document.getElementById('unipay-email-input');
+            const errBox = document.getElementById('unipay-error-msg');
+            if (errBox) {
+                errBox.innerText = '';
+                errBox.classList.add('hidden');
+            }
+            if (input) {
+                input.value = normalizeEmail(prefillEmail);
+            }
+            if (modal) {
+                modal.classList.remove('hidden');
+            }
+        };
+
+        window.closeUnipayModal = function() {
+            const modal = document.getElementById('unipay-modal');
+            if (modal) {
+                modal.classList.add('hidden');
+            }
+            pendingOrderSubmitting = false;
+            const btn = document.getElementById('btn-unipay-pay');
+            if (btn) btn.disabled = false;
+        };
+
+        function showUnipayModalError(msg) {
+            const errBox = document.getElementById('unipay-error-msg');
+            if (!errBox) return;
+            errBox.innerText = msg;
+            errBox.classList.remove('hidden');
+        }
+
+        // 送出至後端建立 PAYUNi 訂單並跳轉支付頁面
+        window.submitUnipayPayment = async function() {
+            if (pendingOrderSubmitting) return;
+            const input = document.getElementById('unipay-email-input');
+            const targetEmail = normalizeEmail(input ? input.value : '');
+            const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+            if (!targetEmail || !emailRegex.test(targetEmail)) {
+                showUnipayModalError('請輸入有效的 Google 帳號 Email（例如：example@gmail.com）');
+                return;
+            }
+
+            if (window.trackEvent) window.trackEvent('click_pay_submit', { amount: UNIPAY_BUYOUT_PRICE });
+            const whitelistStatus = await checkEmailInWhitelist(targetEmail);
+            if (whitelistStatus.allowed) {
+                window.closeUnipayModal();
+                if (window.showAuthNotice) {
+                    const roleNotice = whitelistStatus.isSuperAdmin
+                        ? `✅ 「${targetEmail}」為超級管理員帳號，免付費即可直接點選右上角「登入」！`
+                        : `✅ 「${targetEmail}」已開通正式會員，請直接點選右上角「登入」！`;
+                    window.showAuthNotice(roleNotice);
+                }
+                return;
+            }
+
+            if (!UNIPAY_WORKER_BASE_URL) {
+                showUnipayModalError('尚未設定 PAYUNi 後端服務網址（UNIPAY_WORKER_BASE_URL），完成 Cloudflare Worker 部署與 PAYUNi 個人會員申請後填入即可啟用付款。');
+                return;
+            }
+
+            pendingOrderSubmitting = true;
+            const btn = document.getElementById('btn-unipay-pay');
+            if (btn) btn.disabled = true;
+
+            try {
+                const cleanBase = UNIPAY_WORKER_BASE_URL.replace(/\/+$/, '');
+                const returnUrl = new URL(window.location.href);
+                returnUrl.searchParams.set('pay_status', 'success');
+                returnUrl.searchParams.set('email', targetEmail);
+
+                const resp = await fetch(`${cleanBase}/create-order`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        email: targetEmail,
+                        amount: UNIPAY_BUYOUT_PRICE,
+                        itemDesc: '漢字怪獸筆順習遊戲 - 遊戲會員正式開通',
+                        returnUrl: returnUrl.toString()
+                    })
+                });
+
+                const result = await resp.json();
+                if (!resp.ok || !result || !result.paymentUrl || !result.fields) {
+                    throw new Error((result && result.message) || '建立 PAYUNi 訂單失敗');
+                }
+
+                // 建立隱藏表單 POST 跳轉至 PAYUNi 支付畫面
+                const form = document.createElement('form');
+                form.method = 'POST';
+                form.action = result.paymentUrl;
+                form.style.display = 'none';
+
+                Object.entries(result.fields).forEach(([k, v]) => {
+                    const hiddenInput = document.createElement('input');
+                    hiddenInput.type = 'hidden';
+                    hiddenInput.name = k;
+                    hiddenInput.value = String(v);
+                    form.appendChild(hiddenInput);
+                });
+
+                document.body.appendChild(form);
+                form.submit();
+            } catch (err) {
+                console.warn('PAYUNi 跳轉失敗:', err);
+                showUnipayModalError(`⚠️ 無法前往付款頁面：${err.message || '網路錯誤'}`);
+                pendingOrderSubmitting = false;
+                if (btn) btn.disabled = false;
+            }
+        };
+
+        // 檢查從 PAYUNi 付款完成導回的網址參數
+        window.checkPaymentReturnBanner = function() {
+            try {
+                const params = new URLSearchParams(window.location.search);
+                const status = params.get('pay_status');
+                const paidEmail = normalizeEmail(params.get('email') || '');
+                if (status === 'success') {
+                    const msg = paidEmail
+                        ? `🎉 感謝付款！帳號「${paidEmail}」已開通，請再次點選右上角「登入」即可開始遊戲！`
+                        : '🎉 付款完成！系統正在開通您的帳號，請再次點選右上角「登入」即可開始遊戲！';
+                    if (window.showAuthNotice) window.showAuthNotice(msg);
+                    params.delete('pay_status');
+                    params.delete('email');
+                    const cleanQuery = params.toString();
+                    const cleanUrl = window.location.pathname + (cleanQuery ? `?${cleanQuery}` : '') + window.location.hash;
+                    window.history.replaceState({}, '', cleanUrl);
+                }
+            } catch (e) {}
+        };
+
+        onAuthStateChanged(auth, async (user) => {
+            if (!user) return;
+
+            // 非匿名 Google 登入者：先驗證是否已加入雲端白名單（包含 super_admin 角色）
+            if (!user.isAnonymous) {
+                if (pendingWhitelistBypassUid === user.uid) {
+                    return;
+                }
+                const whitelistStatus = await checkEmailInWhitelist(user.email);
+                if (!whitelistStatus.allowed) {
+                    const attemptedEmail = user.email || '';
+                    pendingWhitelistBypassUid = null;
+                    currentUserIsSuperAdmin = false;
+                    try {
+                        await signOut(auth);
+                        if (window.resetLocalUserVault) window.resetLocalUserVault();
+                        await signInAnonymously(auth);
+                    } catch (e) {}
+                    window.openUnipayModal(attemptedEmail);
+                    return;
+                }
+                pendingWhitelistBypassUid = user.uid;
+                currentUserIsSuperAdmin = whitelistStatus.isSuperAdmin;
+            } else {
+                pendingWhitelistBypassUid = null;
+                currentUserIsSuperAdmin = false;
+            }
+
+            window.currentUser = user;
+            if (window.setAnalyticsUserType) {
+                if (user.isAnonymous) {
+                    window.setAnalyticsUserType('guest');
+                } else {
+                    window.setAnalyticsUserType(currentUserIsSuperAdmin ? 'super_admin' : 'member');
+                    if (window.trackEvent) window.trackEvent('login_success', { is_super_admin: currentUserIsSuperAdmin });
+                }
+            }
+            if (window.onUserLogin) window.onUserLogin(user);
+        });
+
+        window.checkPaymentReturnBanner();
+        window.initAuth();
+    </script>
+
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        'child-yellow': '#ffde59',
+                        'child-pink': '#FF4aba',
+                        'child-blue': '#415acc',
+                        'child-green': '#1bd2b2',
+                        'child-orange': '#fdaa3a',
+                        'grid-red': '#E53E3E',
+                    },
+                    fontFamily: {
+                        sans: ['Noto Sans TC', 'sans-serif'],
+                        fun: ['Mochiyom Pop One', 'Noto Sans TC', 'sans-serif'],
+                    }
+                }
+            }
+        }
+    </script>
+
+    <style>
+        body {
+            background-color: #F8F9FA;
+            background-image: radial-gradient(#E2E8F0 1.5px, transparent 1.5px);
+            background-size: 24px 24px;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        /* 米字格背景 CSS */
+        .mi-zi-ge {
+            position: relative;
+            background-color: #FAF6EE;
+            background-image: 
+                radial-gradient(rgba(0, 0, 0, 0.02) 1px, transparent 1px),
+                radial-gradient(rgba(180, 150, 100, 0.04) 1px, transparent 1px);
+            background-size: 8px 8px, 12px 12px;
+            border: 4px solid #E53E3E;
+            border-radius: 1.5rem;
+            box-shadow: 0 10px 25px -5px rgba(229, 62, 62, 0.2), 0 8px 10px -6px rgba(229, 62, 62, 0.2);
+        }
+
+        .mi-zi-ge::before {
+            content: '';
+            position: absolute;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background: 
+                linear-gradient(to right, transparent calc(50% - 1px), rgba(229, 62, 62, 0.4) 50%, transparent calc(50% + 1px)),
+                linear-gradient(to bottom, transparent calc(50% - 1px), rgba(229, 62, 62, 0.4) 50%, transparent calc(50% + 1px)),
+                linear-gradient(45deg, transparent calc(50% - 0.5px), rgba(229, 62, 62, 0.25) 50%, transparent calc(50% + 0.5px)),
+                linear-gradient(-45deg, transparent calc(50% - 0.5px), rgba(229, 62, 62, 0.25) 50%, transparent calc(50% + 0.5px));
+            pointer-events: none;
+            border-radius: 1.2rem;
+        }
+
+        #character-target svg {
+            display: block;
+            margin: auto;
+        }
+
+        #user-canvas {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            z-index: 10;
+            touch-action: none;
+            border-radius: 1.2rem;
+        }
+
+        .btn-3d {
+            transition: all 0.08s ease;
+            box-shadow: 0 4px 0 0 #cbd5e1;
+        }
+        .btn-3d:hover {
+            transform: translateY(-1px);
+            box-shadow: 0 5px 0 0 #94a3b8;
+        }
+        .btn-3d:active {
+            transform: translateY(3px);
+            box-shadow: 0 1px 0 0 #94a3b8;
+        }
+
+        @keyframes gridBlinkOnce {
+            0%, 100% {
+                background-color: #FAF6EE;
+                box-shadow: 0 10px 25px -5px rgba(229, 62, 62, 0.2), 0 8px 10px -6px rgba(229, 62, 62, 0.2);
+            }
+            50% {
+                background-color: #FECACA;
+                box-shadow: 0 0 28px 6px rgba(229, 62, 62, 0.65);
+            }
+        }
+
+        .grid-blink-once {
+            animation: gridBlinkOnce 0.6s ease-in-out 1;
+        }
+
+        /* 字庫專用：第 1 款 LXGW WenKai TC（霞鶩文楷繁體）加粗毛筆風格 */
+        .vault-brush-font {
+            font-family: 'LXGW WenKai TC', 'BiauKai', 'DFKai-SB', '標楷體', serif;
+            font-weight: 700;
+            -webkit-text-stroke: 0.75px currentColor;
+            line-height: 1.1;
+        }
+
+        /* 1~5星與謎之怪獸專屬微金屬質感字卡外框：右上打光立體邊框 + 絲滑順暢底色漸層 */
+        .monster-card-5 {
+            background:
+                radial-gradient(circle at 92% 8%, rgba(255, 255, 255, 0.92) 0%, rgba(255, 251, 235, 0.35) 38%, transparent 72%),
+                linear-gradient(225deg, #FFFBEB 0%, #FEF3C7 28%, #FDE68A 62%, #F59E0B 100%);
+            border-style: solid;
+            border-width: 2.5px;
+            border-top-color: #FFFBEB;
+            border-right-color: #FEF3C7;
+            border-bottom-color: #92400E;
+            border-left-color: #B45309;
+            box-shadow: -2px 4px 10px rgba(180, 83, 9, 0.35), inset -1.5px 1.5px 2px rgba(255, 255, 255, 0.95);
+        }
+        .monster-card-4 {
+            background:
+                radial-gradient(circle at 92% 8%, rgba(255, 255, 255, 0.9) 0%, rgba(255, 228, 230, 0.35) 38%, transparent 72%),
+                linear-gradient(225deg, #FFF1F2 0%, #FFE4E6 30%, #FECDD3 64%, #FB7185 100%);
+            border-style: solid;
+            border-width: 2.5px;
+            border-top-color: #FFF1F2;
+            border-right-color: #FFE4E6;
+            border-bottom-color: #9F1239;
+            border-left-color: #BE123C;
+            box-shadow: -2px 4px 9px rgba(190, 18, 60, 0.28), inset -1.5px 1.5px 2px rgba(255, 255, 255, 0.92);
+        }
+        .monster-card-3 {
+            background:
+                radial-gradient(circle at 92% 8%, rgba(255, 255, 255, 0.9) 0%, rgba(224, 242, 254, 0.35) 38%, transparent 72%),
+                linear-gradient(225deg, #F0F9FF 0%, #E0F2FE 30%, #BAE6FD 65%, #38BDF8 100%);
+            border-style: solid;
+            border-width: 2.5px;
+            border-top-color: #F0F9FF;
+            border-right-color: #E0F2FE;
+            border-bottom-color: #075985;
+            border-left-color: #0369A1;
+            box-shadow: -2px 3px 8px rgba(3, 105, 161, 0.25), inset -1.5px 1.5px 2px rgba(255, 255, 255, 0.92);
+        }
+        .monster-card-2 {
+            background:
+                radial-gradient(circle at 92% 8%, rgba(255, 255, 255, 0.9) 0%, rgba(220, 252, 231, 0.35) 38%, transparent 72%),
+                linear-gradient(225deg, #F0FDF4 0%, #DCFCE7 30%, #BBF7D0 65%, #4ADE80 100%);
+            border-style: solid;
+            border-width: 2px;
+            border-top-color: #F0FDF4;
+            border-right-color: #DCFCE7;
+            border-bottom-color: #166534;
+            border-left-color: #15803D;
+            box-shadow: -2px 3px 7px rgba(21, 128, 61, 0.22), inset -1.5px 1.5px 2px rgba(255, 255, 255, 0.9);
+        }
+        .monster-card-1 {
+            background:
+                radial-gradient(circle at 92% 8%, rgba(255, 255, 255, 0.95) 0%, rgba(241, 245, 249, 0.4) 38%, transparent 72%),
+                linear-gradient(225deg, #FFFFFF 0%, #F8FAFC 32%, #E2E8F0 68%, #CBD5E1 100%);
+            border-style: solid;
+            border-width: 2px;
+            border-top-color: #FFFFFF;
+            border-right-color: #F8FAFC;
+            border-bottom-color: #64748B;
+            border-left-color: #94A3B8;
+            box-shadow: -2px 3px 6px rgba(100, 116, 139, 0.22), inset -1.5px 1.5px 2px rgba(255, 255, 255, 0.95);
+        }
+        .monster-card-mystery {
+            background:
+                radial-gradient(circle at 92% 8%, rgba(199, 210, 254, 0.55) 0%, rgba(129, 140, 248, 0.2) 38%, transparent 72%),
+                linear-gradient(225deg, #4338CA 0%, #3730A3 35%, #2E1065 70%, #1E1B4B 100%);
+            border-style: solid;
+            border-width: 2px;
+            border-top-color: #C7D2FE;
+            border-right-color: #A5B4FC;
+            border-bottom-color: #1E1B4B;
+            border-left-color: #312E81;
+            box-shadow: -2px 3px 9px rgba(49, 46, 129, 0.35), inset -1px 1px 2px rgba(224, 231, 255, 0.45);
+        }
+
+        .confetti-particle {
+            position: absolute;
+            pointer-events: none;
+            z-index: 30;
+            border-radius: 2px;
+            animation: confettiFall 1.2s cubic-bezier(0.25, 0.46, 0.45, 0.94) forwards;
+        }
+
+        @keyframes confettiFall {
+            0% { opacity: 1; transform: translate(0, 0) rotate(0deg) scale(1); }
+            100% { opacity: 0; transform: translate(var(--tx), var(--ty)) rotate(var(--rot)) scale(0.4); }
+        }
+
+        /* LouieLucas STUDIO 過場載入畫面：文字呼吸燈與樹芽填滿綻放動畫 */
+        @keyframes breathingText {
+            0%, 100% {
+                opacity: 0.42;
+                transform: scale(0.99);
+            }
+            50% {
+                opacity: 1;
+                transform: scale(1);
+            }
+        }
+
+        .studio-breathing-text {
+            animation: breathingText 1.2s ease-in-out infinite;
+        }
+
+        @keyframes sproutBloom {
+            0% { transform: scale(1); }
+            50% { transform: scale(1.045); }
+            100% { transform: scale(1); }
+        }
+
+        .logo-bloom-complete {
+            animation: sproutBloom 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+        }
+
+        /* =========================================================================
+           字卡等級養成系統（Lv.1 ~ Lv.10）流光與星等專屬呼吸光暈（GPU 加速優化版）
+           ========================================================================= */
+        @keyframes foilSweepGpu {
+            0% { transform: translate3d(-145%, 0, 0) rotate(25deg); }
+            55%, 100% { transform: translate3d(235%, 0, 0) rotate(25deg); }
+        }
+        @keyframes royalAuraOpacity {
+            0%, 100% { opacity: 0.62; }
+            50% { opacity: 1; }
+        }
+
+        /* Lv.3 一階特效：銀箔斜紋閃卡流光（平滑羽化） */
+        .foil-lv3::after {
+            content: '';
+            position: absolute;
+            top: -45%;
+            left: -45%;
+            width: 75%;
+            height: 190%;
+            background: linear-gradient(90deg,
+                rgba(255, 255, 255, 0) 0%,
+                rgba(255, 255, 255, 0.14) 22%,
+                rgba(255, 255, 255, 0.45) 38%,
+                rgba(255, 255, 255, 0.68) 50%,
+                rgba(255, 255, 255, 0.45) 62%,
+                rgba(255, 255, 255, 0.14) 78%,
+                rgba(255, 255, 255, 0) 100%);
+            pointer-events: none;
+            animation: foilSweepGpu 3s ease-in-out infinite;
+            animation-play-state: paused;
+        }
+
+        /* Lv.6 二階與 Lv.10 滿級內部流光：平滑紅金斜向流光（速度與一階一致） */
+        .foil-lv6::after,
+        .foil-lv10::after {
+            content: '';
+            position: absolute;
+            top: -45%;
+            left: -45%;
+            width: 80%;
+            height: 190%;
+            background: linear-gradient(90deg,
+                rgba(210, 200, 255, 0.05) 0%,
+                rgba(218, 200, 245, 0.5) 25%,
+                rgba(255, 255, 255, 0.78) 50%,
+                rgba(250, 220, 150, 0.6) 64%,
+                rgba(255, 180, 150, 0.18) 80%,
+                rgba(255, 255, 255, 0.1) 100%);
+            pointer-events: none;
+            animation: foilSweepGpu 3s ease-in-out infinite;
+            animation-play-state: paused;
+        }
+
+        /* 滿級星等專屬高亮度外光暈層（純 opacity GPU 動畫，零 box-shadow 重繪） */
+        .royal-aura-layer {
+            position: absolute;
+            inset: -2px;
+            border-radius: 13px;
+            pointer-events: none;
+            opacity: 0.62;
+            animation: royalAuraOpacity 2s ease-in-out infinite;
+            animation-play-state: paused;
+        }
+        .royal-aura-5 {
+            box-shadow: 0 0 6px 1.5px rgba(255, 255, 255, 1), 0 0 13px 3px rgba(253, 224, 71, 1), 0 0 20px 4px rgba(245, 158, 11, 0.72), inset 0 0 12px rgba(255, 255, 255, 0.95);
+        }
+        .royal-aura-4 {
+            box-shadow: 0 0 6px 1.5px rgba(255, 255, 255, 1), 0 0 13px 3px rgba(253, 164, 175, 1), 0 0 20px 4px rgba(244, 63, 94, 0.72), inset 0 0 12px rgba(255, 255, 255, 0.95);
+        }
+        .royal-aura-3 {
+            box-shadow: 0 0 6px 1.5px rgba(255, 255, 255, 1), 0 0 13px 3px rgba(125, 211, 252, 1), 0 0 20px 4px rgba(14, 165, 233, 0.72), inset 0 0 12px rgba(255, 255, 255, 0.95);
+        }
+        .royal-aura-2 {
+            box-shadow: 0 0 6px 1.5px rgba(255, 255, 255, 1), 0 0 13px 3px rgba(110, 231, 183, 1), 0 0 20px 4px rgba(16, 185, 129, 0.72), inset 0 0 12px rgba(255, 255, 255, 0.95);
+        }
+        .royal-aura-1 {
+            box-shadow: 0 0 6px 1.5px rgba(255, 255, 255, 1), 0 0 12px 2.5px rgba(203, 213, 225, 0.95), 0 0 18px 3.5px rgba(148, 163, 184, 0.7), inset 0 0 12px rgba(255, 255, 255, 0.95);
+        }
+        .royal-aura-0 {
+            box-shadow: 0 0 6px 1.5px rgba(224, 231, 255, 0.95), 0 0 13px 3px rgba(129, 140, 248, 0.9), 0 0 20px 4px rgba(99, 102, 241, 0.65), inset 0 0 12px rgba(199, 210, 254, 0.85);
+        }
+
+        .royal-crown-border-5 { border-color: #FACC15 !important; }
+        .royal-crown-border-4 { border-color: #FB7185 !important; }
+        .royal-crown-border-3 { border-color: #38BDF8 !important; }
+        .royal-crown-border-2 { border-color: #34D399 !important; }
+        .royal-crown-border-1 { border-color: #CBD5E1 !important; }
+        .royal-crown-border-0 { border-color: #A5B4FC !important; }
+
+        .crown-inner-frame {
+            position: absolute;
+            inset: 3px;
+            border-radius: 9px;
+            border: 1.5px solid rgba(255, 255, 255, 0.95);
+            box-shadow: inset 0 0 10px rgba(255, 255, 255, 0.85);
+            pointer-events: none;
+        }
+        .crown-inner-frame-5 { border-color: rgba(254, 249, 195, 0.98); box-shadow: 0 0 4px rgba(253, 224, 71, 0.85), inset 0 0 8px rgba(255, 255, 255, 0.92); }
+        .crown-inner-frame-4 { border-color: rgba(255, 228, 230, 0.98); box-shadow: 0 0 4px rgba(253, 164, 175, 0.85), inset 0 0 8px rgba(255, 255, 255, 0.92); }
+        .crown-inner-frame-3 { border-color: rgba(224, 242, 254, 0.98); box-shadow: 0 0 4px rgba(125, 211, 252, 0.85), inset 0 0 8px rgba(255, 255, 255, 0.92); }
+        .crown-inner-frame-2 { border-color: rgba(209, 250, 229, 0.98); box-shadow: 0 0 4px rgba(110, 231, 183, 0.85), inset 0 0 8px rgba(255, 255, 255, 0.92); }
+        .crown-inner-frame-1 { border-color: rgba(248, 250, 252, 0.98); box-shadow: 0 0 4px rgba(203, 213, 225, 0.85), inset 0 0 8px rgba(255, 255, 255, 0.92); }
+        .crown-inner-frame-0 { border-color: rgba(199, 210, 254, 0.95); box-shadow: 0 0 4px rgba(129, 140, 248, 0.8), inset 0 0 8px rgba(199, 210, 254, 0.85); }
+
+        /* 僅在捲軸視窗可見範圍內 (.is-visible) 才播放動畫並開啟 GPU 圖層，極大化節省裝置資源 */
+        .vault-card-anim.is-visible .foil-lv3::after,
+        .vault-card-anim.is-visible .foil-lv6::after,
+        .vault-card-anim.is-visible .foil-lv10::after,
+        .vault-card-anim.is-visible .royal-aura-layer {
+            animation-play-state: running;
+            will-change: transform, opacity;
+        }
+    </style>
+</head>
+<body class="min-h-screen text-slate-800 flex flex-col justify-start p-2 sm:p-4 font-sans max-w-2xl mx-auto">
+
+    <!-- LouieLucas STUDIO 開機過場載入畫面（固定 3 秒由下往上填滿樹芽） -->
+    <div id="studio-splash-screen" style="font-family: 'Fredoka', 'Noto Sans TC', sans-serif;" class="fixed inset-0 z-[100] bg-white flex flex-col items-center justify-between px-6 py-8 transition-opacity duration-500">
+        <!-- 頂部保留空間維持視覺黃金比例置中 -->
+        <div class="h-6"></div>
+
+        <!-- 中央核心視覺：雙 L 鉛筆樹芽 SVG Logo + LouieLucas STUDIO -->
+        <div id="logo-stage" class="flex flex-col items-center justify-center">
+            <div class="w-48 sm:w-56 aspect-square flex items-center justify-center">
+                <svg viewBox="0 0 360 390" class="w-full h-full overflow-visible" xmlns="http://www.w3.org/2000/svg">
+                    <defs>
+                        <!-- 1. 由下往上填滿的動態遮罩（3 秒推進至 y=0） -->
+                        <clipPath id="logo-fill-clip">
+                            <rect id="logo-fill-rect" x="0" y="390" width="360" height="390" />
+                        </clipPath>
+
+                        <!-- 2. 橘黃 ➔ 翠綠 ➔ 嫩綠 主漸層 -->
+                        <linearGradient id="grad-vertical-main" x1="0%" y1="100%" x2="0%" y2="0%">
+                            <stop offset="0%" stop-color="#EE6C4D" />
+                            <stop offset="28%" stop-color="#F6B93B" />
+                            <stop offset="68%" stop-color="#2ECC71" />
+                            <stop offset="100%" stop-color="#8CE051" />
+                        </linearGradient>
+
+                        <!-- 3. 內側深綠陰影折疊漸層 -->
+                        <linearGradient id="grad-inner-shadow" x1="0%" y1="100%" x2="0%" y2="0%">
+                            <stop offset="0%" stop-color="#1E8449" />
+                            <stop offset="100%" stop-color="#27AE60" />
+                        </linearGradient>
+
+                        <!-- 4. 右側上方橫槓漸層 -->
+                        <linearGradient id="grad-horiz-top" x1="0%" y1="0%" x2="100%" y2="0%">
+                            <stop offset="0%" stop-color="#138D75" />
+                            <stop offset="45%" stop-color="#48C9B0" />
+                            <stop offset="100%" stop-color="#A3E635" />
+                        </linearGradient>
+
+                        <!-- 5. 右側下方橫槓漸層 -->
+                        <linearGradient id="grad-horiz-bottom" x1="0%" y1="0%" x2="100%" y2="0%">
+                            <stop offset="0%" stop-color="#E55039" />
+                            <stop offset="48%" stop-color="#F39C12" />
+                            <stop offset="100%" stop-color="#F8C291" />
+                        </linearGradient>
+
+                        <!-- 6. 頂端樹芽葉片漸層 -->
+                        <linearGradient id="grad-leaf-left" x1="0%" y1="100%" x2="100%" y2="0%">
+                            <stop offset="0%" stop-color="#38B000" />
+                            <stop offset="100%" stop-color="#9EF01A" />
+                        </linearGradient>
+                        <linearGradient id="grad-leaf-right" x1="0%" y1="100%" x2="100%" y2="0%">
+                            <stop offset="0%" stop-color="#2DC653" />
+                            <stop offset="100%" stop-color="#80ED99" />
+                        </linearGradient>
+                    </defs>
+
+                    <!-- 【底層】未填色前的淺灰輪廓線稿 -->
+                    <g opacity="0.16" fill="#94A3B8">
+                        <path d="M 112 125 L 136 108 L 136 276 C 136 296 146 310 164 316 L 154 316 C 126 310 112 290 112 262 Z" />
+                        <path d="M 156 108 L 180 125 L 180 264 C 180 288 193 306 218 316 L 198 316 C 169 306 156 286 156 258 Z" />
+                        <path d="M 112 125 L 146 92 L 180 125 L 180 144 L 146 114 L 112 144 Z" />
+                        <path d="M 142 96 L 142 74 C 142 64 134 56 124 52 L 128 48 C 138 53 144 60 146 68 C 148 60 154 53 164 48 L 168 52 C 158 56 150 64 150 74 L 150 96 Z" />
+                        <path d="M 142 68 C 122 68 106 54 106 32 C 128 32 142 46 142 68 Z" />
+                        <path d="M 150 68 C 150 48 164 36 184 36 C 184 56 170 68 150 68 Z" />
+                        <rect x="180" y="256" width="102" height="22" rx="1" />
+                        <rect x="192" y="294" width="90" height="22" rx="1" />
+                    </g>
+
+                    <!-- 【上層】彩色本體（套用由下往上的動態 clipPath 填色） -->
+                    <g clip-path="url(#logo-fill-clip)">
+                        <rect x="180" y="256" width="102" height="22" fill="url(#grad-horiz-top)" />
+                        <path d="M 186 294 L 282 294 L 282 316 L 204 316 C 194 310 189 303 186 294 Z" fill="url(#grad-horiz-bottom)" />
+                        <path d="M 112 142 C 124 134 132 132 136 132 L 136 172 C 126 176 118 182 112 192 Z" fill="url(#grad-inner-shadow)" opacity="0.88" />
+                        <path d="M 180 142 C 168 134 160 132 156 132 L 156 172 C 166 176 174 182 180 192 Z" fill="url(#grad-inner-shadow)" opacity="0.88" />
+                        <path d="M 112 125 L 136 108 L 136 274 C 136 295 147 308 166 316 L 154 316 C 126 310 112 290 112 260 Z" fill="url(#grad-vertical-main)" />
+                        <path d="M 156 108 L 180 125 L 180 264 C 180 288 193 306 218 316 L 198 316 C 169 306 156 286 156 258 Z" fill="url(#grad-vertical-main)" />
+                        <path d="M 112 125 L 146 92 L 180 125 L 180 145 L 146 114 L 112 145 Z" fill="url(#grad-vertical-main)" />
+                        <path d="M 142 96 L 142 74 C 142 64 134 56 124 52 L 128 48 C 138 53 144 60 146 68 C 148 60 154 53 164 48 L 168 52 C 158 56 150 64 150 74 L 150 96 Z" fill="#2ECC71" />
+                        <path d="M 142 68 C 122 68 106 54 106 32 C 128 32 142 46 142 68 Z" fill="url(#grad-leaf-left)" />
+                        <path d="M 140 66 Q 125 52 111 37" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" fill="none" opacity="0.65" />
+                        <path d="M 150 68 C 150 48 164 36 184 36 C 184 56 170 68 150 68 Z" fill="url(#grad-leaf-right)" />
+                        <path d="M 152 66 Q 166 53 179 41" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" fill="none" opacity="0.65" />
+                    </g>
+                </svg>
+            </div>
+
+            <!-- 工作室品牌名稱（套用呼吸燈效果） -->
+            <div class="studio-breathing-text flex flex-col items-center -mt-7 sm:-mt-8 select-none">
+                <div class="text-4xl sm:text-5xl font-bold tracking-tight text-[#0F3D3E]">
+                    LouieLucas
+                </div>
+                <div class="text-base sm:text-lg font-bold tracking-[0.28em] text-[#0F3D3E] mt-0.5 pl-[0.28em]">
+                    STUDIO
+                </div>
+            </div>
+
+            <!-- Loading 百分比進度顯示 -->
+            <div id="loading-progress-label" class="mt-4 text-xs sm:text-sm font-bold tracking-widest text-[#0F3D3E]/80 select-none">
+                LOADING... 0%
+            </div>
+        </div>
+
+        <!-- 下方版權所有權英文宣告 -->
+        <div class="flex flex-col items-center text-center select-none">
+            <p class="text-[11px] sm:text-xs font-medium tracking-wider text-slate-500">
+                Designed by LouieLucas Studio. All rights reserved by LouieLucas Studio.
+            </p>
+        </div>
+    </div>
+
+    <!-- 頂部用戶帳號與分頁導覽 -->
+    <header class="w-full text-center mb-2 shrink-0">
+        <div class="flex items-center justify-between bg-white px-3 sm:px-4 py-1.5 rounded-2xl shadow-md border border-slate-200 mb-2 gap-2">
+            <button onclick="openGameGuide()" class="btn-3d bg-blue-200 hover:brightness-105 text-black border border-blue-600 text-xs font-black px-2.5 py-1 rounded-full flex items-center gap-1.5 shadow-sm shrink-0">
+                <i class="fa-solid fa-circle-question text-black"></i> 遊戲說明
+            </button>
+            <div id="user-info" class="flex items-center gap-1.5 shrink-0">
+                <span id="user-display" class="text-xs font-bold bg-slate-100 text-slate-700 px-2.5 py-1 rounded-full border border-slate-200 flex items-center gap-1">
+                    👤 訪客模式
+                </span>
+                <button id="btn-google-login" onclick="loginWithGoogle()" class="btn-3d bg-white hover:bg-blue-50 text-slate-800 border border-slate-300 text-xs font-black px-2.5 py-1 rounded-full flex items-center gap-1 shadow-sm">
+                    <i class="fa-brands fa-google text-red-500"></i> 登入
+                </button>
+                <button id="btn-google-logout" onclick="logoutGoogle()" class="hidden btn-3d bg-slate-200 hover:bg-slate-300 text-slate-700 border border-slate-300 text-xs font-black px-2.5 py-1 rounded-full">
+                    登出
+                </button>
+            </div>
+        </div>
+
+        <!-- 登入提示訊息橫幅 (預設隱藏) -->
+        <div id="auth-notice-banner" class="hidden w-full bg-amber-100 border border-amber-400 text-amber-900 text-xs font-bold px-3 py-1.5 rounded-xl mb-2 flex items-center justify-between">
+            <span id="auth-notice-text"></span>
+            <button onclick="document.getElementById('auth-notice-banner').classList.add('hidden')" class="ml-2 text-amber-800 font-black">✕</button>
+        </div>
+
+        <!-- 四大主分頁選單按鈕 -->
+        <nav class="grid grid-cols-4 gap-1.5 sm:gap-2.5">
+            <button onclick="switchTab('tab-practice')" id="nav-practice" 
+                class="tab-btn btn-3d py-3 px-1 rounded-xl font-black text-sm sm:text-base bg-child-blue text-white border border-blue-600 flex items-center justify-center gap-1">
+                <span>✏️</span> 訓練
+            </button>
+            <button onclick="switchTab('tab-challenge')" id="nav-challenge" 
+                class="tab-btn btn-3d py-3 px-1 rounded-xl font-black text-sm sm:text-base bg-slate-100 text-slate-700 border border-slate-300 flex items-center justify-center gap-1">
+                <span>🎯</span> 挑戰
+            </button>
+            <button onclick="switchTab('tab-competition')" id="nav-competition" 
+                class="tab-btn btn-3d py-3 px-1 rounded-xl font-black text-sm sm:text-base bg-slate-100 text-slate-700 border border-slate-300 flex items-center justify-center gap-1">
+                <span>⚔️</span> 競賽
+            </button>
+            <button onclick="switchTab('tab-vault')" id="nav-vault" 
+                class="tab-btn btn-3d py-3 px-1 rounded-xl font-black text-sm sm:text-base bg-slate-100 text-slate-700 border border-slate-300 flex items-center justify-center gap-1">
+                <span>📖</span> 收藏
+            </button>
+        </nav>
+    </header>
+
+    <!-- 1 & 2. 筆順訓練 / 筆順挑戰 主要區域 -->
+    <main id="main-learning-view" class="w-full bg-white p-1 sm:p-1 rounded-3xl shadow-xl border-3 border-slate-100 flex flex-col items-center justify-center mb-auto gap-3">
+        
+        <!-- 輸入欄與功能區 (垂直置中排版) -->
+        <div class="w-full flex items-center justify-center gap-2.5 p-2 bg-slate-50 rounded-2xl border border-slate-200">
+            <div class="flex-1 max-w-[200px]">
+                <input type="text" id="char-input" maxlength="1" placeholder="點擊搜尋漢字" 
+                    class="w-full text-center text-2xl font-black border-2 border-child-blue rounded-xl p-1 bg-blue-50/30 text-child-blue focus:outline-none focus:ring-2 focus:ring-child-blue shadow-inner h-11"
+                    oninput="handleInputChar(this.value)">
+            </div>
+
+            <div class="flex gap-1 shrink-0">
+                <button onclick="clearAllContent()" title="清除"
+                    class="btn-3d bg-child-green text-slate-900 font-black px-4 py-2 h-11 rounded-xl border border-teal-600 text-sm sm:text-base flex items-center justify-center gap-1.5">
+                    <i class="fa-solid fa-trash-can text-base sm:text-lg"></i>清除
+                </button>
+            </div>
+        </div>
+
+        <!-- 提示卡片 -->
+        <div id="feedback-card" class="w-full bg-blue-100 border-2 border-child-blue/40 rounded-xl py-1 px-4 text-center shadow-sm">
+            <p id="feedback-text" class="text-sm sm:text-base font-black text-child-blue tracking-wide">
+                點擊「播放筆順」觀看漢字怎麼寫喔！
+            </p>
+        </div>
+
+        <!-- 漢字怪獸屬性與戰力偵測標籤 (訓練 / 挑戰共用) -->
+        <div id="learning-monster-stats" class="w-full max-w-[360px] flex items-center justify-center">
+            <div style="width: calc(13em + 2.5rem);" class="bg-slate-100/90 border border-slate-300 text-slate-700 px-3 py-1 rounded-full text-xs sm:text-sm font-black flex items-center justify-center gap-1.5 shadow-2xs whitespace-nowrap">
+                <span>?部</span>
+                <span class="text-slate-300">｜</span>
+                <span>?系</span>
+                <span class="text-slate-300">｜</span>
+                <span class="text-rose-600">⚔️?</span>
+            </div>
+        </div>
+
+        <!-- 米字格畫布 (垂直置中) -->
+        <div class="relative w-full max-w-[320px] sm:max-w-[360px] aspect-square flex items-center justify-center my-1">
+            <div id="grid-container" class="mi-zi-ge w-full h-full relative overflow-hidden flex items-center justify-center">
+                <div id="character-target" class="w-full h-full flex items-center justify-center"></div>
+                <canvas id="user-canvas"></canvas>
+            </div>
+        </div>
+
+        <!-- 按鈕群 (整合暫停/繼續至快寫與慢寫按鈕，均分為 3 個按鈕) -->
+        <div id="control-buttons-group" class="w-full max-w-[360px] grid grid-cols-3 gap-2">
+            <button id="btn-slow" onclick="toggleSpeedPlay(0.4)" 
+                class="btn-3d bg-child-orange text-black font-black h-12 rounded-xl border border-sky-300 flex items-center justify-center gap-1.5 text-sm sm:text-base">
+                <i id="icon-slow" class="fa-solid fa-play text-xl"></i> 跟寫
+            </button>
+            <button id="btn-fast" onclick="toggleSpeedPlay(1)" 
+                class="btn-3d bg-child-orange text-black font-black h-12 rounded-xl border border-sky-300 flex items-center justify-center gap-1.5 text-sm sm:text-base">
+                <i id="icon-fast" class="fa-solid fa-play text-xl"></i> 示範
+            </button>
+            <button id="btn-clear" onclick="clearUserCanvas()" 
+                class="btn-3d bg-child-green text-black font-black h-12 rounded-xl border border-teal-600 flex items-center justify-center text-sm sm:text-base">
+                清除筆跡
+            </button>
+        </div>
+
+        <!-- 筆畫調整選單 (恢復單行佈局) -->
+        <div id="settings-menu-group" class="w-full max-w-[360px] bg-slate-100 p-2.5 rounded-2xl border border-slate-200 flex items-center justify-between transition-all">
+            <span class="text-sm font-black text-slate-700 shrink-0">筆畫調整:</span>
+            
+            <!-- 顏色選擇器 -->
+            <div class="flex gap-1.5 items-center shrink-0" id="color-picker-group">
+                <button onclick="setBrushColor('#2f7fff', this)" class="color-btn w-6 h-6 rounded-full bg-[#5271FF] border-2 border-white shadow-sm ring-2 ring-slate-900 transition-all"></button>
+                <button onclick="setBrushColor('#e12626', this)" class="color-btn w-6 h-6 rounded-full bg-[#E53E3E] border-2 border-white shadow-sm transition-all"></button>
+                <button onclick="setBrushColor('#fce11d', this)" class="color-btn w-6 h-6 rounded-full bg-[#FFDE59] border-2 border-white shadow-sm transition-all"></button>
+                <button onclick="setBrushColor('#0ac7a6', this)" class="color-btn w-6 h-6 rounded-full bg-[#00C2CB] border-2 border-white shadow-sm transition-all"></button>
+            </div>
+
+            <!-- 三段粗細按鈕 (細、中、粗 線條示意圖) -->
+            <div class="flex gap-1.5 items-center shrink-0" id="size-picker-group">
+                <!-- 細 -->
+                <button onclick="setBrushSize(6, this)" title="細筆畫" class="size-btn w-7 h-7 rounded-full bg-white border border-slate-300 flex items-center justify-center shadow-sm transition-all">
+                    <div class="w-4 h-[2px] bg-slate-800 rounded-full"></div>
+                </button>
+                <!-- 中 (預設選取) -->
+                <button onclick="setBrushSize(12, this)" title="中筆畫" class="size-btn w-7 h-7 rounded-full bg-white border border-slate-300 flex items-center justify-center shadow-sm ring-2 ring-slate-900 transition-all">
+                    <div class="w-4 h-[4px] bg-slate-800 rounded-full"></div>
+                </button>
+                <!-- 粗 -->
+                <button onclick="setBrushSize(20, this)" title="粗筆畫" class="size-btn w-7 h-7 rounded-full bg-white border border-slate-300 flex items-center justify-center shadow-sm transition-all">
+                    <div class="w-4 h-[7px] bg-slate-800 rounded-full"></div>
+                </button>
+            </div>
+        </div>
+    </main>
+
+    <!-- 3. 筆順競賽分頁 (隱藏狀態) -->
+    <div id="tab-competition-view" class="hidden w-full bg-white p-3 sm:p-5 rounded-3xl shadow-xl border-3 border-slate-100 flex flex-col gap-4 mb-auto">
+        <!-- 競賽首頁區塊 (包含橫幅、等級選擇、三欄英雄榜) -->
+        <div id="comp-home-section" class="flex flex-col gap-4">
+            <div class="bg-gradient-to-r from-orange-400 to-amber-500 p-3 min-h-[76px] rounded-2xl text-black text-center shadow-md flex flex-col items-center justify-center">
+                <h2 class="text-lg font-black tracking-wide">⚔️ 選擇等級進行挑戰吧! ⚔️</h2>
+                <p class="text-sm mt-1 opacity-95">※登入Google帳號可保存最佳戰績※</p>
+            </div>
+
+            <!-- 等級選擇器 -->
+            <div id="comp-level-selector" class="flex justify-center gap-3">
+                <button onclick="startCompetition('easy')" class="btn-3d bg-emerald-500 text-white font-black py-2.5 px-5 rounded-xl text-base border border-emerald-600">初級</button>
+                <button onclick="startCompetition('medium')" class="btn-3d bg-blue-500 text-white font-black py-2.5 px-5 rounded-xl text-base border border-blue-600">中級</button>
+                <button onclick="startCompetition('hard')" class="btn-3d bg-purple-500 text-white font-black py-2.5 px-5 rounded-xl text-base border border-purple-600">高級</button>
+            </div>
+
+            <!-- 三欄式排行榜面板 (初級 / 中級 / 高級) -->
+            <div id="comp-leaderboard-panel" class="bg-slate-50 p-3 rounded-2xl border border-slate-200">
+                <h3 class="text-sm font-black text-slate-700 mb-3 flex items-center justify-center gap-1.5">
+                    <i class="fa-solid fa-trophy text-amber-500"></i> 全站競賽英雄榜 (前 10 名)
+                </h3>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                    <!-- 初級榜 -->
+                    <div class="bg-white p-2.5 rounded-xl border border-emerald-200 shadow-sm">
+                        <div class="font-black text-emerald-700 text-center pb-1.5 mb-1.5 border-b border-emerald-100">🌱 初級英雄榜</div>
+                        <div id="leaderboard-easy" class="flex flex-col gap-1 max-h-48 overflow-y-auto">
+                            <div class="text-center text-slate-400 py-2">載入中...</div>
+                        </div>
+                    </div>
+                    <!-- 中級榜 -->
+                    <div class="bg-white p-2.5 rounded-xl border border-blue-200 shadow-sm">
+                        <div class="font-black text-blue-700 text-center pb-1.5 mb-1.5 border-b border-blue-100">🚀 中級英雄榜</div>
+                        <div id="leaderboard-medium" class="flex flex-col gap-1 max-h-48 overflow-y-auto">
+                            <div class="text-center text-slate-400 py-2">載入中...</div>
+                        </div>
+                    </div>
+                    <!-- 高級榜 -->
+                    <div class="bg-white p-2.5 rounded-xl border border-purple-200 shadow-sm">
+                        <div class="font-black text-purple-700 text-center pb-1.5 mb-1.5 border-b border-purple-100">👑 高級英雄榜</div>
+                        <div id="leaderboard-hard" class="flex flex-col gap-1 max-h-48 overflow-y-auto">
+                            <div class="text-center text-slate-400 py-2">載入中...</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 競賽專用米字格與提示區域 (開始競賽後顯示) -->
+        <div id="comp-play-area" class="hidden flex flex-col items-center gap-3 w-full">
+            <!-- 目前得分獨立顯示於訊息列上方 -->
+            <div class="w-full flex justify-center">
+                <div class="bg-child-orange text-black px-5 py-1.5 rounded-2xl font-black text-base sm:text-lg shadow-md border border-amber-700 tracking-wide flex items-center gap-2">
+                    <!-- 競賽雙劍 SVG 圖示 (與競賽分頁主題一致) -->
+                    <svg class="w-6 h-6 shrink-0 drop-shadow-sm" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <!-- 左上至右下寶劍 -->
+                        <path d="M7 7L12 6L26 20L23 23L9 9L7 7Z" fill="#F8FAFC" stroke="#475569" stroke-width="1.8" stroke-linejoin="round"/>
+                        <path d="M21 25L26 20" stroke="#FFDE59" stroke-width="3" stroke-linecap="round"/>
+                        <path d="M24.5 22.5L29 27" stroke="#92400E" stroke-width="2.6" stroke-linecap="round"/>
+                        <circle cx="29.5" cy="27.5" r="1.8" fill="#FFDE59" stroke="#92400E" stroke-width="1.2"/>
+                        <!-- 右上至左下寶劍 -->
+                        <path d="M29 7L24 6L10 20L13 23L27 9L29 7Z" fill="#E2E8F0" stroke="#475569" stroke-width="1.8" stroke-linejoin="round"/>
+                        <path d="M15 25L10 20" stroke="#FFDE59" stroke-width="3" stroke-linecap="round"/>
+                        <path d="M11.5 22.5L7 27" stroke="#92400E" stroke-width="2.6" stroke-linecap="round"/>
+                        <circle cx="6.5" cy="27.5" r="1.8" fill="#FFDE59" stroke="#92400E" stroke-width="1.2"/>
+                    </svg>
+                    <span>目前得分：<span id="comp-score-display">0</span> 分</span>
+                </div>
+            </div>
+
+            <!-- 說明列 (置中對齊顯示累計錯誤與題目) -->
+            <div class="w-full bg-amber-50 border-2 border-amber-400/60 rounded-2xl py-2 px-4 flex items-center justify-center shadow-sm">
+                <p id="comp-feedback-text" class="text-sm sm:text-base font-black text-slate-900 tracking-wide text-center w-full">
+                    累計錯誤 0 / 3 次 ｜ 準備中...
+                </p>
+            </div>
+
+            <!-- 競賽怪獸屬性與戰力偵測標籤 -->
+            <div id="comp-monster-stats" class="w-full flex items-center justify-center">
+                <div style="width: calc(13em + 2.5rem);" class="bg-slate-100/90 border border-slate-300 text-slate-700 px-3 py-1 rounded-full text-xs sm:text-sm font-black flex items-center justify-center gap-1.5 shadow-2xs whitespace-nowrap">
+                    <span>?部</span>
+                    <span class="text-slate-300">｜</span>
+                    <span>?系</span>
+                    <span class="text-slate-300">｜</span>
+                    <span class="text-rose-600">⚔️?</span>
+                </div>
+            </div>
+
+            <!-- 米字格畫布 -->
+            <div class="relative w-full max-w-[300px] aspect-square flex items-center justify-center my-1">
+                <div id="comp-grid-container" class="mi-zi-ge w-full h-full relative overflow-hidden flex items-center justify-center">
+                    <div id="comp-character-target" class="w-full h-full flex items-center justify-center"></div>
+                </div>
+            </div>
+
+            <!-- 專用控制按鈕 (重新開始與結束競賽) -->
+            <div class="w-full max-w-[300px] flex gap-2">
+                <button onclick="restartCompetition()" class="flex-1 btn-3d bg-child-orange text-black font-black py-2 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-1 border border-orange-600">
+                    <i class="fa-solid fa-rotate-right"></i> 重新開始
+                </button>
+                <button onclick="quitCompetition()" class="flex-1 btn-3d bg-child-green text-black font-black py-2 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-1 border border-slate-600">
+                    <i class="fa-solid fa-door-open"></i> 結束競賽
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 4. 我的字庫收藏分頁 (隱藏狀態) -->
+    <div id="tab-vault-view" class="hidden w-full bg-white p-3 sm:p-5 rounded-3xl shadow-xl border-3 border-slate-100 flex flex-col gap-3 mb-auto">
+        <!-- 頂部成就計數橫幅 (與競賽頁鼓勵橫幅同高，取消第二行文字避免切換跳動) -->
+        <div class="bg-gradient-to-r from-orange-400 to-amber-500 p-3 min-h-[76px] rounded-2xl text-black text-center shadow-md flex items-center justify-center">
+            <div class="flex items-center justify-center gap-1.5 flex-wrap">
+                <span class="text-base sm:text-lg font-black text-black">你已捕獲:</span>
+                <span id="vault-count" class="text-2xl sm:text-3xl font-black text-rose-600 bg-white/95 px-3 py-0.5 rounded-xl border-2 border-white shadow-[0_3px_8px_rgba(180,83,9,0.35)] drop-shadow-[0_1px_1px_rgba(0,0,0,0.15)]">0</span>
+                <span class="text-base sm:text-lg font-black text-black">隻漢字怪獸</span>
+            </div>
+        </div>
+
+        <!-- 我的等級、累計星數與右側新增資訊框 (統一琥珀底色與深琥珀框線外觀) -->
+        <div class="w-full flex flex-wrap items-center justify-center gap-2">
+            <div class="bg-amber-100 text-black px-4 py-1.5 rounded-2xl font-black text-sm sm:text-base shadow-md border border-amber-700 tracking-wide flex items-center gap-1.5">
+                <span>我的等級:</span>
+                <span id="vault-badge">漢字小菜鳥 🐣</span>
+            </div>
+            <div class="bg-amber-100 text-black px-4 py-1.5 rounded-2xl font-black text-sm sm:text-base shadow-md border border-amber-700 tracking-wide flex items-center gap-1.5">
+                <span>累計星數:</span>
+                <span id="vault-total-stars" class="text-rose-600">0 ⭐</span>
+            </div>
+            
+        </div>
+
+        <!-- 全站等級英雄榜 (前 10 名) -->
+        <div class="bg-slate-50 p-3 rounded-2xl border border-slate-200 shadow-sm">
+            <h3 class="text-sm font-black text-slate-800 mb-2 flex items-center justify-center gap-1.5">
+                <span>👑</span> 全站等級英雄榜（前 10 名）
+            </h3>
+            <div id="vault-leaderboard-list" class="flex flex-col gap-1.5 max-h-52 overflow-y-auto text-xs">
+                <div class="text-center text-slate-400 py-2">載入英雄榜中...</div>
+            </div>
+        </div>
+
+        <!-- 我的漢字怪獸字庫獨立標題與垂直捲軸區域 -->
+        <div class="bg-amber-50/40 p-3 rounded-2xl border border-amber-200/80 flex flex-col gap-2.5">
+            <div class="flex items-center justify-center px-1">
+                <h3 class="text-sm sm:text-base font-black text-slate-800 flex items-center justify-center gap-1.5">
+                    <span>📖</span> 我的漢字怪獸寶庫
+                </h3>
+            </div>
+            <!-- 依 5★ 到 1★ 與謎之怪獸分層顯示的垂直捲軸區域 -->
+            <div id="vault-grid" class="flex flex-col gap-3 max-h-[26rem] overflow-y-auto p-1"></div>
+        </div>
+    </div>
+
+    <!-- 頁尾 -->
+    <footer class="mt-3 text-center text-xs text-slate-400 font-medium shrink-0">
+       🌟Created by LouieLucas Studio.🌟 
+          © 2026 All rights reserved.
+    </footer>
+
+    <!-- 遊戲說明彈跳視窗 (覆蓋於最上層) -->
+    <div id="game-guide-modal" onclick="if(event.target === this) closeGameGuide()" class="hidden fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div class="bg-white w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl shadow-2xl border-4 border-blue-300 p-5 sm:p-6 text-left relative animate-[fadeIn_0.15s_ease-out]">
+            <div class="flex items-center justify-between pb-3 mb-3 border-b border-slate-200">
+                <h2 class="text-lg sm:text-xl font-black text-slate-900 flex items-center gap-2">
+                    <i class="fa-solid fa-circle-question text-child-blue"></i> 漢字筆順遊戲說明
+                </h2>
+                <button onclick="closeGameGuide()" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 font-black flex items-center justify-center shrink-0">
+                    ✕
+                </button>
+            </div>
+
+            <div class="flex flex-col gap-2.5 text-xs sm:text-sm text-slate-700 leading-relaxed">
+                <!-- 系統公告區塊（由 Firebase Firestore public/data/config/announcement 即時控制顯示與內容） -->
+                <div id="guide-announcement-box" class="hidden bg-gradient-to-r from-amber-50 to-orange-50 p-3 rounded-2xl border-2 border-amber-300 shadow-2xs">
+                    <div class="font-black text-amber-900 mb-1 flex items-center gap-1.5">
+                        <span>📢</span> 系統公告
+                    </div>
+                    <p id="guide-announcement-text" class="text-slate-800 font-bold whitespace-pre-line"></p>
+                </div>
+
+                <div class="bg-gradient-to-r from-purple-50 to-purple-50 p-3 rounded-2xl border border-purple-200/80 shadow-2xs">
+                    <div class="font-black text-purple-800 mb-1 flex items-center gap-1.5">
+                        <span>🌟</span> 設計理念
+                    </div>
+                    <p class="text-slate-700">告別枯燥學習，讓孩子們一起來捕捉漢字怪獸吧~</p>
+                    <p>玩遊戲、學筆順，輕鬆紮實寫字力！</p>
+                    </div>
+
+                <!-- 整合四大玩法說明於單一簡潔藍色框 -->
+                <div class="bg-blue-50/80 p-3.5 rounded-2xl border border-blue-200 flex flex-col gap-2.5">
+                    <div>
+                        <div class="font-black text-child-blue mb-0.5">✏️ 訓練模式</div>
+                        <p>輸入漢字自由練習，或點「跟寫、示範」學習正確筆順。</p>
+                    </div>
+
+                    <div class="border-t border-blue-200/60 pt-2">
+                        <div class="font-black text-child-blue mb-0.5">🎯 挑戰模式</div>
+                        <p>挑戰正確筆順，立即捕獲「漢字怪獸」加入收藏！</p>
+                        <p>重複挑戰成功還能升級怪獸!</p>
+                    </div>
+
+                    <div class="border-t border-blue-200/60 pt-2">
+                        <div class="font-black text-child-blue mb-0.5">⚔️ 競賽模式</div>
+                        <p>選定等級對戰隨機怪獸，每回合有3次機會爭取最高積分登上英雄榜！</p>
+                    </div>
+
+                    <div class="border-t border-blue-200/60 pt-2">
+                        <div class="font-black text-child-blue mb-0.5">📖 收藏寶庫</div>
+                        <p>查看個人等級、星等、收藏與積分排行榜！</p>
+                        <p class="text-purple-700 font-bold mt-1.5">※開通Google帳號登入可雲端保存所有紀錄！</p>
+                    </div>
+                </div>
+            </div>
+
+            <div class="mt-4 text-center">
+                <button onclick="closeGameGuide()" class="btn-3d w-full bg-child-blue text-white font-black py-2.5 rounded-2xl border border-blue-700 text-sm sm:text-base">
+                    開始遊戲！
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- PAYUNi 個人會員開通與 Google 帳號註冊彈跳視窗 -->
+    <div id="unipay-modal" onclick="if(event.target === this) closeUnipayModal()" class="hidden fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div class="bg-white w-full max-w-md rounded-3xl shadow-2xl border-4 border-amber-300 p-5 sm:p-6 text-left relative">
+            <div class="flex items-center justify-between pb-3 mb-3 border-b border-slate-200">
+                <h2 class="text-lg sm:text-xl font-black text-slate-900 flex items-center gap-2">
+                    <span>💳</span> 開通google帳號登入遊戲
+                </h2>
+                <button onclick="closeUnipayModal()" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 font-black flex items-center justify-center shrink-0">
+                    ✕
+                </button>
+            </div>
+
+            <div class="flex flex-col gap-3 text-xs sm:text-sm text-slate-700 leading-relaxed">
+                <div class="bg-amber-50 border border-amber-200 rounded-2xl p-3">
+                    <div class="font-black text-amber-900 mb-1">✨一次性購買方案</div>
+                    <p class="text-slate-700">開通google帳號登入遊戲可雲端保存，怪獸收藏與全站英雄榜成績。使用第三方支付完成PAYUNi付款。</p>
+                </div>
+
+                <div class="flex flex-col gap-1">
+                    <label for="unipay-email-input" class="font-black text-slate-800">
+                        要註冊／開通白名單的 Google 帳號 Email：
+                    </label>
+                    <input id="unipay-email-input" type="email" placeholder="請輸入要註冊的 Google 帳號（例如：child@gmail.com）"
+                        class="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-300 focus:border-child-blue focus:outline-none text-sm font-bold text-slate-900 bg-slate-50">
+                    <span class="text-[11px] text-slate-500">※ 預設帶入您剛選取的 Google 帳號，也可修改為您想註冊的 Google 帳號。</span>
+                </div>
+
+                <div id="unipay-error-msg" class="hidden bg-rose-50 border border-rose-300 text-rose-800 text-xs font-bold px-3 py-2 rounded-xl"></div>
+
+                <div class="flex gap-2 mt-1">
+                    <button type="button" onclick="closeUnipayModal()" class="btn-3d flex-1 bg-slate-100 text-slate-700 font-black py-2.5 rounded-xl border border-slate-300 text-sm">
+                        稍後再說
+                    </button>
+                    <button id="btn-unipay-pay" type="button" onclick="submitUnipayPayment()" class="btn-3d flex-[2] bg-child-orange text-black font-black py-2.5 px-4 rounded-xl border border-amber-700 text-sm flex items-center justify-center gap-1.5">
+                        <span>🚀</span> 前往 PAYUNi 付款（NT$ 199）
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- JavaScript 核心邏輯 -->
+    <script>
+        // 學習與畫布全域狀態變數
+        let currentTab = 'practice';
+        let currentChar = '永';
+        let writer = null;
+        let strokeSpeed = 1;
+        let isPaused = false;
+        let isAnimating = false;
+        let challengeMistakes = 0;
+
+        // 自由繪圖畫布變數
+        let canvas = null;
+        let ctx = null;
+        let isDrawing = false;
+        let brushColor = '#2f7fff';
+        let brushSize = 12;
+
+        // 競賽模式全域狀態變數
+        let compLevel = 'easy';
+        let compScore = 0;
+        let compMistakes = 0;
+        let compCompletedStrokes = 0;
+        let isCompeting = false;
+        let compCurrentChar = '';
+        let compWordBank = [];
+        let compWriter = null;
+
+        // 預設備援三級字庫 (若雲端尚未設定時自動使用)
+        const WORD_BANKS = {
+            easy: ['人', '大', '木', '口', '日', '月', '山', '水', '火', '土'],
+            medium: ['春', '夏', '秋', '冬', '風', '雨', '雲', '電', '花', '草'],
+            hard: ['龍', '鳳', '龜', '麟', '鶴', '鷹', '舞', '飛', '躍', '騰']
+        };
+
+        // 成就收藏字庫與排行榜快取
+        const unlockedVault = new Set();
+        const vaultLevels = new Map();
+        const MAX_CARD_LEVEL = 10;
+        const CARD_LEVEL_ATK_FACTOR = 1.06;
+        let vaultCardObserver = null;
+        const charStrokeCountCache = {};
+        const charRadicalCache = {};
+        const moeCharDataCache = {};
+        let mmaRadicalMapPromise = null;
+        const mmaRadicalCache = {};
+        let vaultLeaderboardUnsub = null;
+        let leaderboardUnsub = null;
+        let announcementUnsub = null;
+
+        // =========================================================================
+        // 1. 內建五行部首屬系與攻擊力加成規則表 (可直接在此微調部首字串或倍率)
+        // =========================================================================
+        const MONSTER_ATTRIBUTE_RULES = {
+            fire: {
+                name: '火',
+                icon: '🔥',
+                multiplier: 1.55,
+                badgeClass: 'bg-rose-100 text-rose-800 border-rose-300',
+                radicals: '火日'
+            },
+            water: {
+                name: '水',
+                icon: '💧',
+                multiplier: 1.4,
+                badgeClass: 'bg-sky-100 text-sky-800 border-sky-300',
+                radicals: '水雨巛'
+            },
+            wood: {
+                name: '木',
+                icon: '🌿',
+                multiplier: 1.2,
+                badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+                radicals: '木艸竹禾米瓜麻麥豆黍'
+            },
+            metal: {
+                name: '金',
+                icon: '⚔️',
+                multiplier: 1.65,
+                badgeClass: 'bg-amber-100 text-amber-900 border-amber-300',
+                radicals: '金刀戈矛矢斤殳'
+            },
+            earth: {
+                name: '土',
+                icon: '🪨',
+                multiplier: 1.1,
+                badgeClass: 'bg-stone-200 text-stone-800 border-stone-400',
+                radicals: '土山石田阜厂穴瓦皿'
+            },
+            wind: {
+                name: '風',
+                icon: '🌪️',
+                multiplier: 1.3,
+                badgeClass: 'bg-teal-100 text-teal-800 border-teal-300',
+                radicals: '風飛'
+            },
+            god: {
+                name: '神',
+                icon: '🌟',
+                multiplier: 1.8,
+                badgeClass: 'bg-yellow-100 text-yellow-900 border-yellow-400',
+                radicals: '示王龍'
+            },
+            ice: {
+                name: '冰',
+                icon: '❄️',
+                multiplier: 1.4,
+                badgeClass: 'bg-cyan-100 text-cyan-800 border-cyan-300',
+                radicals: '冫'
+            },
+            king: {
+                name: '王',
+                icon: '👑',
+                multiplier: 1.7,
+                badgeClass: 'bg-purple-100 text-purple-800 border-purple-300',
+                radicals: '力大玉王'
+            },
+            beast: {
+                name: '獸',
+                icon: '🐾',
+                multiplier: 1.3,
+                badgeClass: 'bg-orange-100 text-orange-800 border-orange-300',
+                radicals: '牛犬羊虍豕豸隹魚馬鳥鹿鼠龜'
+            },
+            spirit: {
+                name: '靈',
+                icon: '👻',
+                multiplier: 1.55,
+                badgeClass: 'bg-indigo-100 text-indigo-800 border-indigo-300',
+                radicals: '鬼'
+            },
+            defaultAttr: {
+                name: '普通',
+                icon: '✨',
+                multiplier: 1.0,
+                badgeClass: 'bg-slate-100 text-slate-700 border-slate-300',
+                radicals: ''
+            }
+        };
+
+        // 偏旁變形歸一化對照表（確保偏旁與標準康熙部首一致）
+        const RADICAL_NORMALIZE_MAP = {
+            '氵': '水', '氺': '水',
+            '灬': '火',
+            '忄': '心', '⺗': '心',
+            '扌': '手', '龵': '手',
+            '艹': '艸', '䒑': '艸',
+            '訁': '言', '讠': '言',
+            '钅': '金',
+            '糹': '糸', '纟': '糸',
+            '⻌': '辵', '辶': '辵',
+            '阝': '阜',
+            '王': '玉',
+            '月': '肉',
+            '犭': '犬',
+            '礻': '示',
+            '衤': '衣',
+            '飠': '食', '饣': '食',
+            '刂': '刀',
+            '彳': '行',
+            '牜': '牛',
+            '⺮': '竹',
+            '罒': '网',
+            '⺼': '肉'
+        };
+
+        // =========================================================================
+        // 2. 台灣教育部標準「214 部首 ➔ 筆畫分段精簡對照表」
+        // 格式：部首: [部首本身筆畫數, "0畫字|1畫字|2畫字|3畫字..."]
+        // 總筆畫數 = 部首筆畫數 + 分段索引值
+        // =========================================================================
+        const TW_MOE_RADICAL_TABLE = {
+            "一": [1, "一|七丁|下丈三上|不丑丐|丘世丕丙且|丟丞||並|"],
+            "丨": [1, "丨||丫|中|||串|"],
+            "丶": [1, "丶||丸凡|丹|主|丼|"],
+            "丿": [1, "丿|乃|么久|尹之|乎乍乏|乒乓||乖||乘|"],
+            "乙": [1, "乙|九|乞也|||乩||乳|||乾||亂|"],
+            "亅": [1, "亅|了||予||||事|"],
+            "二": [2, "二|于|互云井五||亙||些亞|亟|"],
+            "亠": [2, "亠|亡|||交亦亥|亨|京享|亭亮|"],
+            "人": [2, "人||仍仇仃仆什介仄今仁|以仙仞仔仕代令他付仗仟|伉伍任件伏伐仲伕休伙伊仰仿份仳企|伺估但佞佇何位佣伽低佔伸住作佗伴你伯佃佐佑似佛余佝伶|供佬佳侍侈來依佯佰使侖佻侃佾併例侏佩|侯信侵保侶促俘俏俐俞係俑俟俄俠俗侮俎俚俊便|值候倔借倉倩倥倍倭俱倦倣倖們倆倀倚倌俺俸修個倨倡俳俯倫俾倒倘倪|偺假健側倏偃偕偉停偏偶偽偵偎偷偌做|傢傀備傑傖傅傘傍|僅傳傾傻傭傲債傯傷催|僥像僚僧僮僕僭僑僱僖|僻億僵儀價儂儉儈|儐儔儒儘|儲儡優償||||儷|儼|"],
+            "儿": [2, "儿|兀|允元|兄充|先光兇兆|免兕克兌|兒兔|兗||兜|||兢|"],
+            "入": [2, "入||內||全||兩|"],
+            "八": [2, "八||六公兮||共|兵|典其具||兼||||||冀|"],
+            "冂": [2, "冂|||冉冊|再|||冒冑||冕|最|"],
+            "冖": [2, "冖||冗|||||冠|冥冢冤|"],
+            "冫": [2, "冫|||冬|冰|冶冷|冽||准凍凌凋|||||凜|凝|"],
+            "几": [2, "几|||||||||凰|凱||凳|"],
+            "凵": [2, "凵||凶|凸出凹|||函|"],
+            "刀": [2, "刁刀|刃|刈切分|刊|刑划刎列|刪別利判刨|券制刷刻刺刮到剁|剋前剌剃則剎削|剜剝剔剖剛|副剪|割剩剴創|剽剷剿|劃|劍劉劈劇|劑|"],
+            "力": [2, "力|||加功|劣|努助劫劬|劾|勇勁勉勃||務動勘勒|勞勝勛|募勦勢勤||||勵|||勸|"],
+            "勹": [2, "勹||勾勻勿|包匆|匈|||匍||匐匏|"],
+            "匕": [2, "匕||化|北||||||匙|"],
+            "匚": [2, "匚|||匝|匠匡|匣|||匪|||匯|匱|"],
+            "匸": [2, "匸||匹|||||||區匿匾|"],
+            "十": [2, "十|千|升午卅|卉半|||卒卓協卑|南|||博|"],
+            "卜": [2, "卜||卞|卡占|||卦|"],
+            "卩": [2, "卩|||卯卮|印危|即卵|卹卷卸|卻|卿|"],
+            "厂": [2, "厂||厄|||||厚|厝原||厥||厭|厲|"],
+            "厶": [2, "厶|||去||||||參|"],
+            "又": [2, "又|叉|及反友||||叔受取|叛|叟|曼|||||||叢|"],
+            "口": [3, "口||叫司右史可召叩台另句叼只叭古叵叨叮叱|吏吉向同吊各合名吒吃吋吁吐吆后|呆吶吳呀呃呎吾否吩呂吞吝吼吭吮含告吹君吧吟吠吵吱呈吻吸|呵咒呻咀呷呸咖味咄咕周咚和呢呱咆呼命咐咎呶咋|哎哄咽咪咦咬咱哀哇咻品咳哉咸咨咫哈咯哂|唔哺哨哩哥哼唉唷哪唧唐哲哭唁哮唆員哦|商唯唬啦啖啕唳啄啜唸啪啃啤啞啡啣啊問售唱|喪喇喱喜喘喳喧喟喚喻啼喝喔喊喃唾單喬喀喲喂喋喉啾啻|嗦嗜嗓嗨嗎嗟嗅嗯嗚嗇嗣嗑嗥嗤嗆嗡|嘗嘛嘆嘎嘟嗽嗾嘀嘖嘈嘍嘉嘔嗷|嘰噓嘹嘲嘮噎噗噴嘶嘻嘩嘿嘯|嘴噤噱噹噸噙噫噪噬噩器噥噯噢|嚅嚐嚎嚏嚇嚀|嚮嚕|嚥嚨|嚼嚶嚴嚷|囀囂囁|囈囉囊|囌|囑|"],
+            "囗": [3, "囗||囚四|因回|囪困囤|固||圃|圈國|圍|圓園|團圖|"],
+            "土": [3, "土|||地圬在圭圳圯|址坊坍坑坏圾坐坎均|坩坤垃坡坼坷坪坦|城垣垂垮垠型垢|埔埋埂埃|域堆堊執埤堵基埠堅堂培|堪堰場堡堯報堤|塑塞塚塔塗塘填塌塢塭塊|塾墊塹境墓塵墅|墮增墜墟墳墀|壁墾壇壅|壑壕壓|壘壙|壢壞壟|壤||||壩|"],
+            "士": [3, "士|壬|||壯|||||壹壺||壽|"],
+            "夂": [3, ""],
+            "夊": [3, "夊|||||||夏|||||||||||夔|"],
+            "夕": [3, "夕||外|夙多||夜|||夠|||夤夥夢|"],
+            "大": [3, "大|夫天太夭|失央|夷夸|夾|奔奈奄奇奉|奎奏奕奐契|奘套奚|奢|奠|奧|奪奩||奮|"],
+            "女": [3, "女||奶奴|妃如妁她妄奸好|妞妍妥妓妤妙妒妣妖妊妝妨|妾妻妹妯姓姆委妳妮始姊姐姒姑姍|娃姚姿姜姣姪姨姦姘姥威姻|娌娓姬娘娑娟娜娠娣娥娩娛|婢婆婁婊婚婉婀娶娼婪婦|媚婷婿媒媛|嫉嫁媳媾嫂媼嫌媽媲|嫩嫖嫘嫗嫡嫦嫣|嫻嬋嬉嫵嬌|嬴嬝|嬰嬪嬤|嬸||孀|"],
+            "子": [3, "孑子孓|孔|孕|字存|孜孝孚|季孤孟|孩|孫|孰|孱孳||孵||學|孺|||孽||孿|"],
+            "宀": [3, "宀||它|宇宅安守|宋宏完|定宗宛宜宙官|宥宣宦客室|容宰家宮害宵宴宸|寇密寄寂寅宿|富寐寓寒||寨寞寡實察寥寢寤寧|寬寫審寮||||寵|寶|"],
+            "寸": [3, "寸|||寺|||封|射|專將尉|尊尋||對||導|"],
+            "小": [3, "小|少||尖||尚|"],
+            "尢": [3, "尢|尤|||尬|||||就|||||尷|"],
+            "尸": [3, "尸|尺|尼||屁尿局尾|屈居屆|屍屏屎屋|展屑屐|屠屜|||屢|履層||||||屬|"],
+            "屮": [3, "屮|屯|"],
+            "山": [3, "山|||屹|岌岔岑岐|岫岱岸岡岩岷岳|峙|峻峨崁峰峽島峪峭|崙崎崆崔崖崇崢崩崛崑|嵐嵌|嵩|嶇嶄|嶝||嶺嶽嶼||||巍|巔巒|巖|"],
+            "巛": [3, "川|||州|||||巢|"],
+            "工": [3, "工||巧巨左||巫|||差|"],
+            "己": [3, "已己巳|巴|||||巷|||巽|"],
+            "巾": [3, "巾||布市|帆|希|帛帚帕帖帑帘|帝帥|師席|帳帶帷常|帽幅幀|幌|幗幔幣幛幕|幢幟||幫|"],
+            "干": [3, "干||平|并年||幸|||||幹|"],
+            "幺": [3, "幺|幻|幼||||幽|||幾|"],
+            "广": [3, "广||||序床庇|庖府店庚底|庠度|庫庭座|庵康庶庸庾|廊廁廂|廈廉|廖廓|廣廚廝廢廠廟||||龐廬||||||廳|"],
+            "廴": [3, "廴||||廷|延|建|"],
+            "廾": [3, "|廿|弁||弄||弈|||||弊|"],
+            "弋": [3, "弋|||式|||||||弒|"],
+            "弓": [3, "弓|引弔|弘弗|弛|弟|弦弩弧|弭|弱|張強|弼||彆|彈||彌|||||彎|"],
+            "彐": [3, "彐||||||||彗||彙|"],
+            "彡": [3, "彡||||彤形||彥||彬彫彩|彭||彰|影|"],
+            "彳": [3, "彳||||役彷|彿彼征往|徊律待後徇很|徐徑徒|從徘徙得御|復循徨|徬微|徹|德徵||徽|"],
+            "心": [4, "心|必||忖忙忍忘忌志|忿快忝忠忽念忱|怯怎性怖怨怏怒怕怡怪怔怵思怠急|恢恍恤恨恬恰恣恕恐恪恥恫恭恆恃恙息恩|悟悚悍恿悉悔您悅悖患悠悌悄|惠悵惘惆悼惚惋惕惜悸悻惡悽惑悴惦情惟悶悲|惻惺愣愉慨愚惱愕意惰愎愜愀惶惴感惹愁想愛愈慈|慄慌態慇慍慎愾愧愴愿|慫慰慮慣慾慷慟慘慕憂慚慶慧慝慼慢|憔憚憊憫憐憩憑憬憧憎憤憲|懂懊憶憾懍懈應懇|懦懣|懲|懵懸懷懶|懺|懼懾懿|戀|"],
+            "戈": [4, "戈|戊|戌戎成戍|我戒|或戕|||戚戛|戟|戢戡|截|戮|戰|戲戴|戳|"],
+            "戶": [4, "戶||||所戾房|扁|扇|扈|扉|"],
+            "手": [4, "手才|扎|扔扒打|扣托扛|抖抗抑扯扭扼抄折投抉抒扳扮扶把批技抓找承|拒抵招抽拆拋抿拓拉拌拈押拗抨拚抱拙披拖抹拍拘拔拄拐拇拂拜抬拎|持拴拳按拾拷指拮拿拼挖拽挈拱括挑拭拯|捐挺捎捕捉捆挨捏挽挾挫捂振挪|控接掛掃掩捱探掖捧掉捲捷掠掘措掙採掀授掬捻掄捨排捩捫掣掌推掏|揉援揭換揆揪揖揩揣握揍提揚揮描揀插捶摒|搭搜搖搾搓搏搞搪搗搬搽損搶搔|摘撇摸摔摑摺摯摹摟撤摩摧|撈撒撰撚撕撥撩撬撐撫播撲撞撓撮|擅擎擂擇擔擁擋撻擒撼擘據撿擊操擄|擠擦擱擰擬|擴擾擲攆擺攀擻|攏|攘攙攔|攜攝|攤攣|攫攪|攬|"],
+            "支": [4, "支|"],
+            "攴": [4, "攴||收|改攻|放|政故|效|敝救敖啟敘敏敗教|敦散敢敞|敬|敲|敵敷數|整|斂斃|"],
+            "文": [4, "文||||||||斐斑|"],
+            "斗": [4, "斗||||||料|斜||斟|斡|"],
+            "斤": [4, "斤|斥|||斧|斫||斬|斯|新|||||斷|"],
+            "方": [4, "方||||於|施|旅旁|旋族旎旌|||旗旖|"],
+            "无": [4, "无|||||既|"],
+            "日": [4, "日|旦|旬早旨旭|旱|易昔昂旺明昏昆昀昌|春是映昨星昭昧|晒晌晉時晏晃|晝晤晚晦晨|智晶晴景暑普晰|暗暉暇暈暖|暢暨|暫暮暴|曉暹曆|曖曙||曝曠|曦|"],
+            "曰": [4, "曰||曳曲|更||曷|書|曹勗|替曾|會|"],
+            "月": [4, "月||有||朋服||朔朗朕|望|朝期||||||朦||朧|"],
+            "木": [4, "木|本未朮札末|朵朽朱朴|材束杉村杖杜杞李杏|枇杵析果枝杷杳東枕杭杯林枚杰枋松板枉|柬柱染架柩柯柵枯柿柔某柚枸柳柄柏柑柞枴查|核桔栽梳桃栓栩桅桐株桑案根格框桓栗桂桌柴桀校|桶梵梔梭梧械梯棄梗梅桿梁梢梓梃條梨梆梱梟|棲棣棚棹植棒棟棺棕棵棠森椒棍棧棘棋椎椅棗棉|楚楫業楠榆楞楔楓極椰楨楷概榔楹楊|榫榨榴構槓榻槁榛榮榕榜榷槐榭槍槌|樓槽槳樁樟樅樊槨模標樣樞樂|樽橡樸橋橙橇樺橫樹橘橢機樵橄|檔檄櫛檜檀檢|檬檻檸櫃檳櫂|櫝櫚櫓櫥||櫻欄|權|||欖|"],
+            "欠": [4, "欠||次||欣|||欲|款欽欺|歇|歌歉|歐|歙||歟||||歡|"],
+            "止": [4, "止|正|此|步|武歧|歪||||歲|||歷||歸|"],
+            "歹": [4, "歹||死||歿|殃殆|殉殊||殘殖|||殤||殮|殯|||殲|"],
+            "殳": [4, "殳|||||段|殷|殺|殼|毀殿||毆毅|"],
+            "毋": [4, "母毋||每||毒||||毓|"],
+            "比": [4, "比|||||毗|"],
+            "毛": [4, "毛|||||||毫|毯|毽|"],
+            "氏": [4, "氏|民氐|||氓|"],
+            "气": [4, "气||氖||氛|氟|氤氧氦氨氣|氫|氯氮||氳|"],
+            "水": [4, "水|永|求汁氾汀|江汞汙汗汝汐池汕|沐沖沅決沁沙汰汪沛沉沈汨沌沒汲沃汾汽|泳沸注泅沾沮沫沼泗泄泉河沿泌泓泣沽沱波泛泱油法泡泰治況泥泊|流洋洱洞洌活洲洪津洶洽派洛洗|浪涕浸涓消浩浦涇浬涉海浮浴浚浙|涯涮淋混淇淡淵淞淚淹淪淳涵液渚涎淮添深淫涼淨淅清淄淤淘淒淌淆淑淙涸淺|港湔游渦渾滋渭測渤渥渲湊湘溉湯湛湃湖渣渠湮渙減湍渡渴渝湧渺|滓源溘溥滄溢溶滅溜準溼溝溯溺滔滇滑溪滂溫|演漓漳滾滴漏漪漸漣漾漬漂滲漕滿漠漩滯漲漿漁漫漢漯漆漱澈滬滌|潑潘潸澎潮潭澗潼潛潦潺潤澄澆潰潔|濁澡濂激澤澧澳濃澱澹|濱濡濤濬濫濠濘濟濯澀濛|瀏瀆瀋瀉濾瀑濺|瀕瀚瀟瀛瀝瀨|瀰瀾|灌|灘灑|||灣|灤|"],
+            "火": [4, "火||灰|灶灼灸災|炊炒炎炕炙|炬炯炳為炫炭炸炮|烈烙烊烤烘烏|烽烹焉焊|煮然無焚焰焦焙|照煜煩煬煉煤煎煦煌煞煥煙|熊熄熔煽熙|熨熱熟熬|燒熾熹燎燈燙燉燃燜燕燐燄|營燦燥燬燮燧燭燴|燻|爆爍|爐|爛||||||||爨|"],
+            "爪": [4, "爪||||爬爭|爰||||||||爵|"],
+            "父": [4, "父||||爸||爹|||爺|"],
+            "爻": [4, "爻|||||||爽|||爾|"],
+            "爿": [4, "爿|||||||||||||牆|"],
+            "片": [4, "片||||版||||牌|牒||牖||||牘|"],
+            "牙": [4, "牙|"],
+            "牛": [4, "牛||牟牝|牢牠牡|物牧|牯牴牲|特|牽犁|犄犀||犒犖|犛||||犢|犧|"],
+            "犬": [4, "犬||犯||狄狀狂|狙狗狐狎|狩狡狠|狷狹狼狽狸|猓猙猛猜猖|猶猷猴猥猩|猾獅猿|獐獎獄|獗|獨|獲獰|獵獸獷|獺獻|||玀|"],
+            "玄": [5, "玄||||||率|"],
+            "玉": [5, "王玉|||玖|玨玫玟玩|玻玳珀珍玷珊玲|珠琉珮班|現理琍琅球琊|琪琳琢琺琶琵琥琴|瑁瑯瑚瑞瑜瑛瑕琿瑙瑟|瑩瑪瑰瑣瑤|璋璃|璣璜|璦璩璧環|璽|瓊|瓏|"],
+            "瓜": [5, "瓜||||||瓠|||||瓢|||瓣|"],
+            "瓦": [5, "瓦||||||瓶瓷|||甄||甌||甕|"],
+            "甘": [5, "甘||||甚||甜|"],
+            "生": [5, "生||||||產|甦甥|"],
+            "用": [5, "用甩||甫甬||甭|"],
+            "田": [5, "甲由申田||男甸|甽|畏界|畝畜畚畔留|異畢略畦|畫番|當畸||||||疆疇|||疊|"],
+            "疋": [5, "疋||||||疏|||疑|"],
+            "疒": [5, "疒|||疝疚疙|疥疫疤|病症疹疾疳疲疽疼|痕疵痔痊|痙痣痘痞痛痢|痿痱痺痰痲痴瘀瘁|瘧瘉瘓瘍瘋|瘟瘠瘤瘩瘦瘡|瘴瘸|療癆癌|癒癘癖||癥癢|癩|癬癮||癱癲|"],
+            "癶": [5, "癶||||癸|||登發|"],
+            "白": [5, "白|百|皂|的|皆皈皇||皎|皖皓|||皚|"],
+            "皮": [5, "皮|||||皰||皴|||皺|"],
+            "皿": [5, "皿|||盂|盆盈盃|盍益盎|盒盛盔|盜|盞盟|盡監|盤|盧盥|盪|"],
+            "目": [5, "目||盯|盲直|省相盼看盾眉盹|眩真眨眠|眼眾眸眷眶眺|睏|睫睜睦睞睹睬睛睪睥督睨|睿瞄睡睽|瞇瞌瞎瞑|瞠瞟瞥瞞|瞳瞰瞬瞧瞪瞭|瞻瞽瞿|矇||矓|||矗||矚|"],
+            "矛": [5, "矛||||矜|"],
+            "矢": [5, "矢||矣|知||矩||短|矮||||矯|"],
+            "石": [5, "石|||矽|砍砌砂研|砸破砷砥砭砰砝砧|硃硫|硬硯硝|硼碎碰碉碑碗碘碌|磁碧碳碩碟|磊磕磐確磋碼碾磅|磨磬磚|磯磷礁磴磺|礎|礙|礪礬礫礦|"],
+            "示": [5, "示|||祁祀社|祈祆祇祉|神祕祟祐祠祝祖祗祚|票祭祥||祺禁祿|禎禍福||禦|禪禧|禮|禱|"],
+            "禸": [5, "||||禹||||萬禽|"],
+            "禾": [5, "禾||私秀禿|秉|秋秒科|秩秤秧秣秦租|移|程稍稈稀稅|稜稟稚稔稠|稱種|穀稿稼稷稻稽|穎穌積穆|穗|穡穢|穩穫|"],
+            "穴": [5, "穴||究|穹空|突穿|窄窈|窒窕|窘窗窖|窟窠|窪窩|窯窮|窺||竄竅||竇|||竊|"],
+            "立": [5, "立|||||站||童竣||端竭||||||競|"],
+            "竹": [6, "竹||竺|竽竿|笆笑|笞笨笠笙笛第符|等筐策筆筏答筍筒筋|筠節筷|算箕筵箏箝箔管箋|範箴箭篁篆篇箱|簑篛篡篙築篩篤|篾篷簍簇|簫簞簣簧簡簪|簾簽簸簷簿|籃籌籍|籐|籠籟|籤||籮籬|||||||籲|"],
+            "米": [6, "米||||粉|粗粒|粥粟|粵粱粳|粽精粹|糊|糖糕|糢糙糠糟糞糜|糧||糯|"],
+            "糸": [6, "糸|系|糾|紉紅紀紂紇約|素紕納索紊級紋紐紙紜紡紗純紛|絀終紮累組統細絆紹絃紳紼|紫絕絨絞絮絡絲給結絢|綑絹綁經綏|綻綽綴維綾緊綺綵綠緇綱綸緒綰綿綜綢網|締緻緯練綞緣緝緞線緩編緬緘|縈縊縑縛縣|縫總縷縱繃縮縲繁繅繆績|繚繡織繕繞|繪繩繭繹繫|辮繼繽纂|續纏||纖纓||||纜|"],
+            "缶": [6, "缶|||缸|缺|缽||||||罄|罈||||||罐|"],
+            "网": [6, "网|||罕罔||罟|||罩署罪置|罰|罵罷|罹|||羅|||||羈|"],
+            "羊": [6, "羊||羋羌|美|羔|羚羞|善|羨群義||羯|羲|||羹羸羶|"],
+            "羽": [6, "羽|||羿|翁翅|習翌翎|翔翕||翠翡翟|翩|翰翱|翳翼|翻翹||耀|"],
+            "老": [6, "老考||||者耆|"],
+            "而": [6, "而|||耐耍|"],
+            "耒": [6, "耒||||耙耘耗耕|耜|"],
+            "耳": [6, "耳|||耶|耿耽|聆聊||聖聘|聞聚|||聯聰聳聱聲|職聶||||聾聽|"],
+            "聿": [6, "聿|||||||肆肄|肅肇|"],
+            "肉": [6, "肉||肌肋|肓肖肝肚肘肛育|肥肺肢肱肩肫肪股肴肯|胄胛胚胖胡胤胃胥胞背胎|能脂胱脆脅胸脊胳脈胭胰胴|脖脯脣脫脩|腎腆腐腔腕腋脹腑脾|腸腰腳腮腥腱腹腺腫腦|膏膀膈膊腿|膠膜膛膝膚|膩膨膳|臀膿臂臆臃膾膺膽臉|臍臏|臘|臚||臟|"],
+            "臣": [6, "臣||臥||||||臧|||臨|"],
+            "自": [6, "自||||臭臬|"],
+            "至": [6, "至|||致|||||臺||臻|"],
+            "臼": [6, "臼||臾||舀|舂||舅與||興|舉||舊|"],
+            "舌": [6, "舌||舍||舐||舒||舔|"],
+            "舛": [6, "舛||||||舜||舞|"],
+            "舟": [6, "舟|||舢|般舫航舨|舶船舷舵||艇|||艘艙||||艦|"],
+            "艮": [6, "艮|良||||||||||艱|"],
+            "色": [6, "色|"],
+            "艸": [6, "艸||艾|芒芍芋|芽芭芳芟花芻芹芥芬芙芝|茄苛苣茅若苦范苧茉苟苗英苜苞苑苒苔苓茁茂|茲茹荊荐茶荀荒荔茗茵茸茴茫草茱荏|荼莖莽莞荻莘莫莊莎莢荸莒莉荷莠莓|萃菅萍菸菩菠菁著菌菽萎菱萌萄華萸菜菊菰萋菲菴萊|葵葉蒂董葷萱葡葫葦落葩葬萼萵葛|蓄蒞蓓蒐蓉蒿蒼蒸蓋蒜蒲蓀蒙蓆|蔽蔚蔗蓮蓬蔥蔑蔣蔬蔭蔓蔔蔡蓿|蕈蕪蕊蕉蕃蕭蕩蕙蕨|薯薜薛薇薪蕾薔薄薑|薰藉藍薩藐藏|藝藩藥藤藪藕|藹蘑藻蘋蘆蘊藺蘇|蘗蘭蘚||蘿蘸|"],
+            "虍": [6, "虍||虎|虐|虔|彪處|虛|虜號虞||||虧|"],
+            "虫": [6, "虫||虱|虹|蚊蚣蚤蚓蚩蚌蚪|蚯蛇蛀蚶蛆蚵蛄蛋蚱|蛛蛭蛙蛔蛟蛤|蛻蜈蜇蜓蛹蛾蜂蜀蜃|蜜蜻蜿蜥蜘蝕蜴蜢|蝠蝨蝶蝙蝌螂蝗蝴蝸蝦|螟螃螢螞融|螳蟈蟀蟆蟒螫蟋螻蟑螺|蟬蟯蟲|蠍蟹蠅蟻|蠕蠔|蠣蠢蠡蠟||蠱|蠶蠹|蠻|"],
+            "血": [6, "血|"],
+            "行": [6, "行|||衍||術|街|衙||衛衝|衡||||||||衢|"],
+            "衣": [6, "衣||初|表衫|袁衷衰袂|袖袋被袞袈袒袍|裂袱裁|補裘裡裟裊裕裙裔裝|裳製裸裴裨裹褂褚|褒褓褐複|褲褪褥褫|褶褸襄褻||襠襖襟|襤|襪|襯襲|"],
+            "襾": [6, "西|||要|||覃||||||覆|"],
+            "見": [7, "見||||規覓|視||||覦親|覬|覲||覺|覽||||觀|"],
+            "角": [7, "角||||||解|||||觴||觸|"],
+            "言": [7, "言||計訂訃|討訊訌訐訖託記訓訕|許訣訝設訪訟訥訛|註詁証詞詐詠評訴詔詛診詆|詮詢誅詣誠試詬詳誇該詫詼詹詩詰詭話|誑誡誘語誦說誌誣誨誥誤誓認|誕諄誼談請諒諸論諉課調諂諍誰|謀諱謂諧諜諮諭諦諺諫諾謁諷|謄謝謙謗謎講謠謊|謹謨謬|譚譎識譏譜譁證|譬警譯議|譽譴護|讀|變|讖讒讓||讚|"],
+            "谷": [7, "谷||||||||||谿豁|"],
+            "豆": [7, "豆|||豈|豉||||豌豎|||豐||||||||||豔|"],
+            "豕": [7, "豕||||豚|象|豢|豪|豬|豫|"],
+            "豸": [7, "豸|||豺豹||貂|貊貉|貌貍||貓|"],
+            "貝": [7, "貝||貞負|貢財|責貧貫販貪貨|費買貿貶賁賀貼貽貯貴貸貳|賊資貲賄賈賅賂賃|賑賓賒|賣賭賢賞賜賤賦賠質賬|賴|購賺賽|贅|贊贈|贏贍|贓|贖贗||贛|"],
+            "赤": [7, "赤||||赦赧|||赫|赭|"],
+            "走": [7, "走||赳赴|起||超趁越||趙趕|趣趟||趨|"],
+            "足": [7, "足||趴||趾|距跎跋跌跚跛跆跑|跡跺跳跟跨路跪|跼|踢踩踏踫踐踝踟|踱踹踵蹂踴蹄|蹋蹉蹈蹊|蹤蹦蹣蹙|躇蹼蹬蹲蹶蹺|躁躂躅躉|躍躊|躑|||躡||躪|"],
+            "身": [7, "身|||躬|||躲||躺|||軀|"],
+            "車": [7, "車|軋|軌軍|軒軔|軟軛|軸軼軻|載軾較輊|輔輓輕輒|輪輝輛輩輟輦輜|輸輯輻|輿轄輾轂轅|轉轍|轔轎||轟|轡|"],
+            "辛": [7, "辛|||||辜|辟|辣||辦辨|||辭||辯|"],
+            "辰": [7, "辰|||辱|||農|"],
+            "辵": [7, "辵|||迆迂巡迄迅|返迎近|迪迫迦迢迥述迭|迺迷追迴送逅逆退逃|逗逕逢逞連速透逝這逖逐通造逍逛途|週逮進逵逸|逼過遊遇達遏道違遂遑運遍遐逾遁|遠遘遣遙遞遜|遭適遮遷遨|選遴遼遲遵遺|避邀邂邁遽還|邇|邊||||邏邐|"],
+            "邑": [7, "邑|||邕|那邢邦邪|邱邸邵|郊郁郎|郡|郭都部|鄉鄂郵|鄒|鄙|鄰鄭鄱鄧||鄹|"],
+            "酉": [7, "酉||酋酊|配酒酌|酗|酣酥|酪酬酩|酵酸酷|醃醉醇醋|醒|醞醣醜|醫醬|||醺|||釀|釁|"],
+            "釆": [7, "|采|||||釉|||||||釋|"],
+            "里": [7, "里||重||野|量||||||釐|"],
+            "金": [8, "金||釜釗針釘|釦釵釧釣|鈕鈣鈍鈞鈔鈉鈐|鈸鈴鉋鉤鉗鉀鈽鈷鉛鈾鉑|銬銀銓銘鉸鉻銅銜銖|鋅鋪銻銷鋒鋁銼鋤銳|錳錢錶錚錦鋼錠錫錐錄鋸錯|鍊鍰鍍鎂鍾鍛鍥鍵鍋錘鍬錨|鎮鎳鎔鎊鎢鎖|鏡鏟鏈鏘鏑鏜鏖鏗鏃鏍鏢鏝鏤|鐘鐃鏽|鐲鐺鐳鐸鐵鐮|鑑鑄鑒|鑠鑣||鑲鑰||鑼鑽鑾|鑿|"],
+            "長": [8, "長|"],
+            "門": [8, "門|閂|閃|閉|閔閑閏間開閒|閘|閩閣閡閤閨閥|閱閭|閻|闆闊闌闋闈|闔闖闐|關|闡|闢|"],
+            "阜": [8, "阜|||阡|阱阮阪防|附阻阿陀|陌限降陋|陛陝陣除陡院|陸陷陰陳陴陶陪陵|隍隆隅陲陽隊階隋|隘隕隔|隙障際||隧險隨|隱||隴|"],
+            "隶": [8, "隶|||||||||隸|"],
+            "隹": [8, "隹||隻|雀|雇雄雋集雁雅|雍雉|雌||雕|雖|雞雙雛雜|離難|"],
+            "雨": [8, "雨|||雪|雲雯|雷電雹零|需|霉霄震霆|霖霑霎霓霏霍|霜霞||霪霧||霸霹露|霾霽||靂靄靈|"],
+            "青": [8, "青|||||靖|||靜靛|"],
+            "非": [8, "非|||||||靠||||靡|"],
+            "面": [9, "面|||||||靦|||||||靨|"],
+            "革": [9, "革||||靶靴|鞅靼|鞏鞍鞋|鞘|鞠|鞭鞦鞣||||韁韃||韆|"],
+            "韋": [9, "韋|||韌|||||韓||韜|"],
+            "韭": [9, "韭|"],
+            "音": [9, "音||章竟|||韶|||||韻||響|"],
+            "頁": [9, "頁||頂頃|須項順|頑頊頌頓頒預|領頗|頡|頰頸頹頷頤頻頭|顆|顓額顏題顎|類願顛||顧|顫|顯|顰|顱|"],
+            "風": [9, "風|||||颯颱|颳||颶|颺|颼|飄|"],
+            "飛": [9, "飛|"],
+            "食": [9, "食||飢|飧|飯飲飪飭飩|飼飾飴飽|餃養餉餅餌|餒餓餘餐|餛館餡餞|餵|餿餽餾|饅|饒饑||饜|||饞|"],
+            "首": [9, "首|"],
+            "香": [9, "香|||||||||馥||馨|"],
+            "馬": [10, "馬||馮馭|馴馳馱|駁|駒駑駙駟駐駝駕駛|駭駱駢|駿騁|騎|騙騖|騫騰騷|驅驃騾驀|驕|驚驛驗|驟||驥驢|||驪|"],
+            "骨": [10, "骨||||骯骰|骷|骸骼|||||髏||髒體髓|"],
+            "高": [10, "高|"],
+            "髟": [10, "髟||||髦|髮髯|髻髭||鬃鬆|鬍|||鬚||鬢|"],
+            "鬥": [10, "鬥|||||鬧|鬨|"],
+            "鬯": [10, "鬯|||||||||||||||||||鬱|"],
+            "鬲": [10, "鬲|"],
+            "鬼": [10, "鬼||||魁魂|魄魅|||魏|||魔|||魘|"],
+            "魚": [11, "魚||||魯魷|鮑|鮫鮮鮪|鯉鯊鯽|鯧鯨|鰍鰓|鰭鰥|鰻鰱鰾鱉|鱔鱗鱖||||鱷鱸|"],
+            "鳥": [11, "鳥||鳩|鳳鳶鳴|鴉鴆|鴛鴒鴕鴣鴦鴨|鴿鴻|鵑鵝鵠|鶉鵬鵡鵪鵲||鷂鶴鶯|鷗鷓|鷥|鷹鷺||||鸚||鸞|"],
+            "鹵": [11, "鹵|||||||||鹹||||鹼鹽|"],
+            "鹿": [11, "鹿||麂||||麋||麓麒麗||麝||麟|"],
+            "麥": [11, "麥||||麩||||麴|麵|"],
+            "麻": [11, "麻|||麼|麾|"],
+            "黃": [12, "黃|"],
+            "黍": [12, "黍|||黎||黏|"],
+            "黑": [12, "黑|||墨|默黔|點黜黝黛|黠||黨|黯||黴||||黷|"],
+            "黹": [12, "黹|"],
+            "黽": [13, "黽|||||||||||鼇|"],
+            "鼎": [13, "鼎|"],
+            "鼓": [13, "鼓|||||鼕|||鼙|"],
+            "鼠": [13, "鼠|||||鼬||||鼴|"],
+            "鼻": [14, "鼻|||鼾|"],
+            "齊": [14, "齊|||齋|"],
+            "齒": [15, "齒|||||齡齣齟|齜齦|齬齪||齲齷|"],
+            "龍": [16, "龍||||||龔|"],
+            "龜": [16, "龜|"],
+            "龠": [17, "龠|"],
+        };
+
+        // 展開後的台灣教育部常用字快查雜湊表：MOE_DICT_MAP["河"] = { radical: "水", strokes: 8 }
+        const MOE_DICT_MAP = {};
+        (function buildMoeDictMap() {
+            for (const [rad, info] of Object.entries(TW_MOE_RADICAL_TABLE)) {
+                const baseStrokes = info[0];
+                const segments = info[1].split('|');
+                segments.forEach((charsStr, extraStrokes) => {
+                    for (const ch of charsStr) {
+                        if (!MOE_DICT_MAP[ch]) {
+                            MOE_DICT_MAP[ch] = {
+                                radical: rad,
+                                strokes: baseStrokes + extraStrokes
+                            };
+                        }
+                    }
+                });
+            }
+        })();
+
+        // 將部首正規化為標準康熙部首字元
+        function normalizeRadical(rawRad) {
+            if (!rawRad) return '無';
+            const ch = String(rawRad).trim().charAt(0);
+            return RADICAL_NORMALIZE_MAP[ch] || ch || '無';
+        }
+
+        // 生僻字備援：載入 Make Me a Hanzi 同源字典 (與 HanziWriter 字庫 100% 同步)
+        async function loadMmaRadicalFallback(char) {
+            if (mmaRadicalCache[char]) return mmaRadicalCache[char];
+            if (!mmaRadicalMapPromise) {
+                mmaRadicalMapPromise = fetch('https://cdn.jsdelivr.net/gh/skishore/makemeahanzi@master/dictionary.txt')
+                    .then(res => res.ok ? res.text() : '')
+                    .then(text => {
+                        if (!text) return;
+                        const lines = text.split('\n');
+                        for (const line of lines) {
+                            if (!line) continue;
+                            try {
+                                const obj = JSON.parse(line);
+                                if (obj && obj.character && obj.radical) {
+                                    mmaRadicalCache[obj.character] = normalizeRadical(obj.radical);
+                                }
+                            } catch (e) {}
+                        }
+                    })
+                    .catch(() => {});
+            }
+            await mmaRadicalMapPromise;
+            return mmaRadicalCache[char] || (TW_MOE_RADICAL_TABLE[char] ? char : '無');
+        }
+
+        // =========================================================================
+        // 3. 台灣教育部標準筆順向量轉換器 (zh-stroke-data -> HanziWriter 格式)
+        // =========================================================================
+        function convertMoeStrokeDataToHanziWriter(moeData) {
+            if (!moeData || !Array.isArray(moeData) || moeData.length === 0) return null;
+            const strokes = [];
+            const medians = [];
+
+            // 台灣教育部 zh-stroke-data 畫布座標為 2048x2048 (Y 軸向下)，
+            // HanziWriter 座標為 1024x1024 (Y 軸向上，底部約 -124，頂部約 900)
+            const mapX = (x) => Math.round((x / 2048) * 1024);
+            const mapY = (y) => Math.round(900 - (y / 2048) * 1024);
+
+            for (const strokeObj of moeData) {
+                if (!Array.isArray(strokeObj.outline) || !Array.isArray(strokeObj.track) || strokeObj.track.length === 0) {
+                    continue;
+                }
+
+                // 轉換外框 SVG Path (M / L / Q / C / Z)
+                let d = '';
+                for (const cmd of strokeObj.outline) {
+                    const type = cmd.type;
+                    if (type === 'M' || type === 'L') {
+                        d += `${type} ${mapX(cmd.x)} ${mapY(cmd.y)} `;
+                    } else if (type === 'Q') {
+                        d += `Q ${mapX(cmd.begin.x)} ${mapY(cmd.begin.y)} ${mapX(cmd.end.x)} ${mapY(cmd.end.y)} `;
+                    } else if (type === 'C') {
+                        d += `C ${mapX(cmd.begin.x)} ${mapY(cmd.begin.y)} ${mapX(cmd.mid.x)} ${mapY(cmd.mid.y)} ${mapX(cmd.end.x)} ${mapY(cmd.end.y)} `;
+                    } else if (type === 'Z') {
+                        d += 'Z ';
+                    }
+                }
+                if (!d.trim()) continue;
+                strokes.push(d.trim());
+
+                // 轉換筆畫中軸軌跡點 (medians)
+                const trackPoints = strokeObj.track.map(pt => [mapX(pt.x), mapY(pt.y)]);
+                if (trackPoints.length === 1) {
+                    trackPoints.push([trackPoints[0][0] + 1, trackPoints[0][1]]);
+                }
+                medians.push(trackPoints);
+            }
+
+            if (strokes.length === 0) return null;
+            return { strokes, medians };
+        }
+
+        // =========================================================================
+        // 300 字 localStorage LRU 持久化筆順快取管理
+        // =========================================================================
+        const MOE_STROKE_LRU_INDEX_KEY = 'hanzi_moe_lru_index_v1';
+        const MOE_STROKE_ITEM_PREFIX = 'hanzi_moe_stroke_v1_';
+        const MOE_STROKE_LRU_LIMIT = 300;
+
+        function readMoeLruIndex() {
+            try {
+                const raw = localStorage.getItem(MOE_STROKE_LRU_INDEX_KEY);
+                const parsed = raw ? JSON.parse(raw) : [];
+                return Array.isArray(parsed) ? parsed : [];
+            } catch (e) {
+                return [];
+            }
+        }
+
+        function writeMoeLruIndex(list) {
+            try {
+                localStorage.setItem(MOE_STROKE_LRU_INDEX_KEY, JSON.stringify(list));
+            } catch (e) {}
+        }
+
+        function getCachedMoeStrokeData(char) {
+            if (moeCharDataCache[char]) return moeCharDataCache[char];
+            try {
+                const raw = localStorage.getItem(MOE_STROKE_ITEM_PREFIX + char);
+                if (!raw) return null;
+                const parsed = JSON.parse(raw);
+                if (parsed && Array.isArray(parsed.strokes) && parsed.strokes.length > 0) {
+                    moeCharDataCache[char] = parsed;
+                    // 更新 LRU 順序至最新
+                    const idxList = readMoeLruIndex().filter(c => c !== char);
+                    idxList.push(char);
+                    writeMoeLruIndex(idxList);
+                    return parsed;
+                }
+            } catch (e) {}
+            return null;
+        }
+
+        function saveCachedMoeStrokeData(char, data) {
+            if (!char || !data || !Array.isArray(data.strokes) || data.strokes.length === 0) return;
+            moeCharDataCache[char] = data;
+            try {
+                let idxList = readMoeLruIndex().filter(c => c !== char);
+                while (idxList.length >= MOE_STROKE_LRU_LIMIT) {
+                    const oldest = idxList.shift();
+                    if (oldest) localStorage.removeItem(MOE_STROKE_ITEM_PREFIX + oldest);
+                }
+                idxList.push(char);
+                localStorage.setItem(MOE_STROKE_ITEM_PREFIX + char, JSON.stringify(data));
+                writeMoeLruIndex(idxList);
+            } catch (e) {
+                // 若瀏覽器空間滿載 (QuotaExceededError)，主動清理最舊 30 筆後重試一次
+                try {
+                    let idxList = readMoeLruIndex().filter(c => c !== char);
+                    const evictCount = Math.min(30, idxList.length);
+                    for (let i = 0; i < evictCount; i++) {
+                        const oldChar = idxList.shift();
+                        if (oldChar) localStorage.removeItem(MOE_STROKE_ITEM_PREFIX + oldChar);
+                    }
+                    idxList.push(char);
+                    localStorage.setItem(MOE_STROKE_ITEM_PREFIX + char, JSON.stringify(data));
+                    writeMoeLruIndex(idxList);
+                } catch (err) {}
+            }
+        }
+
+        // 載入 HanziWriter 原生備援字庫
+        function fetchFallbackHanziWriterData(char, onLoad, onError) {
+            fetch(`https://cdn.jsdelivr.net/npm/hanzi-writer-data@2.0/${encodeURIComponent(char)}.json`)
+                .then(res => {
+                    if (!res.ok) throw new Error('Fallback not found');
+                    return res.json();
+                })
+                .then(data => {
+                    if (data && Array.isArray(data.strokes)) {
+                        moeCharDataCache[char] = data;
+                        if (!MOE_DICT_MAP[char]) {
+                            charStrokeCountCache[char] = data.strokes.length;
+                        }
+                    }
+                    onLoad(data);
+                })
+                .catch(err => {
+                    if (onError) onError(err);
+                });
+        }
+
+        // 自訂 HanziWriter 字形載入器：
+        // - 在台灣教育部 4,808 常用字表 (MOE_DICT_MAP) 內：優先讀 300 字 LRU 快取或載入台灣教育部筆順 (zh-stroke-data)
+        // - 不在表內的生僻字：0ms 跳過 zh-stroke-data，直接連 hanzi-writer-data 備援
+        function twMoeCharDataLoader(char, onLoad, onError) {
+            const isMoeStandardChar = Boolean(MOE_DICT_MAP[char]);
+
+            if (isMoeStandardChar) {
+                const cached = getCachedMoeStrokeData(char);
+                if (cached) {
+                    charStrokeCountCache[char] = MOE_DICT_MAP[char].strokes;
+                    onLoad(cached);
+                    return;
+                }
+
+                const hexCode = char.codePointAt(0).toString(16).toLowerCase();
+                const moeUrl = `https://cdn.jsdelivr.net/gh/c9s/zh-stroke-data@master/utf8/${hexCode}.json`;
+
+                fetch(moeUrl)
+                    .then(res => {
+                        if (!res.ok) throw new Error('MOE stroke not found');
+                        return res.json();
+                    })
+                    .then(rawMoe => {
+                        const converted = convertMoeStrokeDataToHanziWriter(rawMoe);
+                        if (converted) {
+                            saveCachedMoeStrokeData(char, converted);
+                            charStrokeCountCache[char] = MOE_DICT_MAP[char].strokes;
+                            onLoad(converted);
+                        } else {
+                            throw new Error('MOE stroke convert failed');
+                        }
+                    })
+                    .catch(() => {
+                        fetchFallbackHanziWriterData(char, onLoad, onError);
+                    });
+            } else {
+                // 非在 4,808 常用字表內的生僻字：0ms 直接走 hanzi-writer-data 備援
+                if (moeCharDataCache[char]) {
+                    onLoad(moeCharDataCache[char]);
+                    return;
+                }
+                fetchFallbackHanziWriterData(char, onLoad, onError);
+            }
+        }
+
+        // 停用/啟用挑戰模式時的功能按鈕與選單
+        function toggleChallengeUIDisabled(disabled) {
+            const btnFast = document.getElementById('btn-fast');
+            const btnSlow = document.getElementById('btn-slow');
+            const btnClear = document.getElementById('btn-clear');
+            const settingsGroup = document.getElementById('settings-menu-group');
+            const colorBtns = document.querySelectorAll('#color-picker-group button');
+            const sizeBtns = document.querySelectorAll('#size-picker-group button');
+
+            [btnFast, btnSlow, btnClear].forEach(el => {
+                if (el) el.disabled = disabled;
+            });
+
+            colorBtns.forEach(btn => {
+                btn.disabled = disabled;
+                btn.style.pointerEvents = disabled ? 'none' : 'auto';
+            });
+            sizeBtns.forEach(btn => {
+                btn.disabled = disabled;
+                btn.style.pointerEvents = disabled ? 'none' : 'auto';
+            });
+
+            if (disabled) {
+                document.getElementById('control-buttons-group').classList.add('opacity-40', 'pointer-events-none');
+                settingsGroup.classList.add('opacity-40', 'pointer-events-none');
+            } else {
+                document.getElementById('control-buttons-group').classList.remove('opacity-40', 'pointer-events-none');
+                settingsGroup.classList.remove('opacity-40', 'pointer-events-none');
+            }
+        }
+
+        // 載入漢字
+        function loadCharacter(char) {
+            if (!char) {
+                updatePromptByInput();
+                return;
+            }
+
+            // 檢查是否為標準中文字元
+            const isChineseChar = /^[\u4e00-\u9fa5]$/.test(char);
+            if (!isChineseChar) {
+                updateFeedback('請搜尋一隻漢字怪獸。', 'text-child-pink');
+                return;
+            }
+
+            currentChar = char;
+            challengeMistakes = 0;
+            clearUserCanvas();
+            const container = document.getElementById('character-target');
+            container.innerHTML = '';
+            writer = null;
+            initWriter(char);
+            updatePromptByInput();
+            updateMonsterStatsBadge(char, 'learning-monster-stats');
+        }
+
+        function triggerChallengeRedFlash() {
+            const grid = document.getElementById('grid-container');
+            if (!grid) return;
+            grid.classList.remove('grid-blink-once');
+            void grid.offsetWidth;
+            grid.classList.add('grid-blink-once');
+            setTimeout(() => {
+                grid.classList.remove('grid-blink-once');
+            }, 650);
+        }
+
+        function initWriter(char) {
+            if (!char) return;
+            const container = document.getElementById('character-target');
+            const grid = document.getElementById('grid-container');
+            if (grid) grid.classList.remove('grid-blink-once');
+            container.innerHTML = '';
+            const gridWidth = grid.clientWidth;
+
+            try {
+                writer = HanziWriter.create('character-target', char, {
+                    width: gridWidth,
+                    height: gridWidth,
+                    padding: 15,
+                    charDataLoader: twMoeCharDataLoader,
+                    strokeAnimationSpeed: strokeSpeed,
+                    delayBetweenStrokes: 200,
+                    strokeColor: '#2C3E50',
+                    outlineColor: '#CBD5E1',
+                    drawingColor: '#333333',
+                    drawingWidth: 4,
+                    showOutline: true,
+                    showCharacter: currentTab === 'practice',
+                    highlightColor: '#3B82F6',
+                    highlightCompleteColor: '#3B82F6',
+                    showHintAfterMisses: 1,
+                    onLoadCharDataError: function(err) {
+                        console.warn('HanziWriter 載入失敗:', err);
+                        updateFeedback(`⚠️ 抱歉，暫無「${char}」的筆順資料`, 'text-child-orange');
+                    },
+                    onMistake: function() {
+                        if (currentTab === 'challenge') {
+                            challengeMistakes++;
+                            triggerChallengeRedFlash();
+                            if (challengeMistakes >= 3) {
+                                if (writer) writer.cancelQuiz();
+                                updateFeedback('哎呀，挑戰失敗! 請再加強訓練唷!', 'text-child-pink');
+                            } else {
+                                updateFeedback(`總共3次錯誤機會 ｜ 累計錯誤 ${challengeMistakes} / 3 次`, 'text-child-pink');
+                            }
+                        }
+                    },
+                    onComplete: function() {
+                        if (currentTab === 'challenge') {
+                            const prevLv = vaultLevels.get(currentChar) || 0;
+                            const nextLv = Math.min(MAX_CARD_LEVEL, prevLv + 1);
+                            if (prevLv === 0) {
+                                updateFeedback(`恭喜!成功捕獲「${currentChar}」字怪獸 (LV.1)，已加入收藏!`, 'text-child-blue');
+                            } else if (prevLv < MAX_CARD_LEVEL) {
+                                updateFeedback(`太棒了!「${currentChar}」字怪獸升上 LV.${nextLv} 啦!`, 'text-child-blue');
+                            } else {
+                                updateFeedback(`神威再現!「${currentChar}」字怪獸已達滿級 LV.${MAX_CARD_LEVEL}!`, 'text-child-blue');
+                            }
+                            saveToVault(currentChar);
+                            if (window.trackEvent) {
+                                const mStats = getMonsterStats(currentChar);
+                                window.trackEvent('monster_capture', {
+                                    char: currentChar,
+                                    level: nextLv,
+                                    star: getCharStarRating(mStats.strokes)
+                                });
+                            }
+                            speakCharacter(currentChar);
+                            handleQuizSuccessEffects();
+                        }
+                    }
+                });
+
+                if (currentTab === 'challenge') {
+                    writer.quiz();
+                    canvas.style.pointerEvents = 'none';
+                } else {
+                    canvas.style.pointerEvents = 'auto';
+                }
+            } catch (err) {
+                console.warn(err);
+                updateFeedback(`⚠️ 載入「${char}」時發生錯誤`, 'text-child-pink');
+            }
+        }
+
+        // 競賽專用邏輯
+        async function startCompetition(level) {
+            compLevel = level;
+            compScore = 0;
+            compMistakes = 0;
+            compCompletedStrokes = 0;
+            isCompeting = true;
+
+            updateCompScoreUI();
+            document.getElementById('comp-home-section').classList.add('hidden');
+            document.getElementById('comp-play-area').classList.remove('hidden');
+            updateCompFeedback('⏳ 正在從雲端同步最新題庫...');
+
+            // 每次開始競賽前，即時向 Firebase 同步最新題庫
+            const syncRes = await window.loadCloudWordBanks();
+
+            if (!isCompeting) return;
+            if (!syncRes.loaded && syncRes.reason) {
+                console.warn('雲端題庫讀取異常:', syncRes.reason);
+                updateCompFeedback(`⚠️ 雲端讀取異常 (${syncRes.reason})，暫用預設題庫`);
+            }
+            compWordBank = [...WORD_BANKS[level]].sort(() => Math.random() - 0.5);
+            nextCompetitionWord();
+        }
+
+        function restartCompetition() {
+            startCompetition(compLevel);
+        }
+
+        function quitCompetition() {
+            isCompeting = false;
+            compScore = 0;
+            compMistakes = 0;
+            compCompletedStrokes = 0;
+            compCurrentChar = '';
+            document.getElementById('comp-play-area').classList.add('hidden');
+            document.getElementById('comp-home-section').classList.remove('hidden');
+            if (compWriter) {
+                document.getElementById('comp-character-target').innerHTML = '';
+                compWriter = null;
+            }
+        }
+
+        function updateCompScoreUI() {
+            const scoreEl = document.getElementById('comp-score-display');
+            if (scoreEl) scoreEl.innerText = compScore;
+        }
+
+        function triggerCompRedFlash() {
+            const grid = document.getElementById('comp-grid-container');
+            if (!grid) return;
+            grid.classList.remove('grid-blink-once');
+            void grid.offsetWidth;
+            grid.classList.add('grid-blink-once');
+            setTimeout(() => {
+                grid.classList.remove('grid-blink-once');
+            }, 650);
+        }
+
+        // 競賽背景預載下 3 題的筆順與部首屬性資料（不影響當前作答流暢度）
+        function preloadUpcomingCompWords(count = 3) {
+            if (!Array.isArray(compWordBank) || compWordBank.length === 0) return;
+            const upcoming = compWordBank.slice(-count);
+            for (const ch of upcoming) {
+                if (!ch || !/^[\u4e00-\u9fa5]$/.test(ch)) continue;
+                // 1. 預載筆順資料（會自動寫入記憶體與 300 字 localStorage LRU 快取）
+                twMoeCharDataLoader(ch, () => {}, () => {});
+                // 2. 若不在內建 4,808 常用字表內，同步預載部首與總筆畫屬性
+                if (!MOE_DICT_MAP[ch]) {
+                    ensureCharFullMetadata([ch]);
+                }
+            }
+        }
+
+        function nextCompetitionWord() {
+            if (compWordBank.length === 0) {
+                endCompetition(true);
+                return;
+            }
+            compCompletedStrokes = 0;
+            compCurrentChar = compWordBank.pop();
+            updateCompFeedback(`總共3次錯誤機會 ｜ 累計錯誤 ${compMistakes} / 3 次`);
+            updateMonsterStatsBadge(compCurrentChar, 'comp-monster-stats');
+            initCompWriter(compCurrentChar);
+            // 背景預抓接下來 3 題的筆順與部首屬性資料
+            preloadUpcomingCompWords(3);
+        }
+
+        function initCompWriter(char) {
+            const container = document.getElementById('comp-character-target');
+            const grid = document.getElementById('comp-grid-container');
+            if (grid) grid.classList.remove('grid-blink-once');
+            container.innerHTML = '';
+            const gridWidth = document.getElementById('comp-grid-container').clientWidth;
+
+            try {
+                compWriter = HanziWriter.create('comp-character-target', char, {
+                    width: gridWidth,
+                    height: gridWidth,
+                    padding: 15,
+                    charDataLoader: twMoeCharDataLoader,
+                    strokeAnimationSpeed: 1,
+                    delayBetweenStrokes: 200,
+                    strokeColor: '#2C3E50',
+                    outlineColor: '#CBD5E1',
+                    drawingColor: '#333333',
+                    drawingWidth: 4,
+                    highlightColor: '#3B82F6',
+                    highlightCompleteColor: '#3B82F6',
+                    showOutline: true,
+                    showCharacter: false,
+                    onCorrectStroke: function(strokeData) {
+                        compCompletedStrokes = strokeData.strokeNum + 1;
+                    },
+                    onMistake: function() {
+                        if (!isCompeting) return;
+                        compMistakes++;
+                        triggerCompRedFlash();
+                        if (compMistakes >= 3) {
+                            endCompetition(false);
+                        } else {
+                            updateCompFeedback(`總共3次錯誤機會 ｜ 累計錯誤 ${compMistakes} / 3 次`);
+                        }
+                    },
+                    onComplete: function() {
+                        if (!isCompeting) return;
+                        compScore++;
+                        updateCompScoreUI();
+                        speakCharacter(compCurrentChar);
+                        playCompConfettiAndNext();
+                    }
+                });
+                compWriter.quiz();
+            } catch (e) {
+                console.warn('競賽 HanziWriter 載入錯誤:', e);
+            }
+        }
+
+        function playCompConfettiAndNext() {
+            const target = document.getElementById('comp-grid-container');
+            const charTarget = document.getElementById('comp-character-target');
+            if (target) {
+                const colors = ['#FFDE59', '#FF4aba', '#415acc', '#1bd2b2', '#FF914D'];
+                for (let i = 0; i < 24; i++) {
+                    const particle = document.createElement('div');
+                    particle.className = 'confetti-particle';
+                    particle.style.backgroundColor = colors[Math.floor(Math.random() * colors.length)];
+                    particle.style.left = '50%';
+                    particle.style.top = '50%';
+                    particle.style.width = `${Math.random() * 8 + 6}px`;
+                    particle.style.height = `${Math.random() * 8 + 6}px`;
+                    const tx = (Math.random() - 0.5) * 260;
+                    const ty = (Math.random() - 0.5) * 260;
+                    const rot = Math.random() * 360;
+                    particle.style.setProperty('--tx', `${tx}px`);
+                    particle.style.setProperty('--ty', `${ty}px`);
+                    particle.style.setProperty('--rot', `${rot}deg`);
+                    target.appendChild(particle);
+                    setTimeout(() => particle.remove(), 1200);
+                }
+            }
+
+            setTimeout(() => {
+                if (!isCompeting) return;
+                if (charTarget) {
+                    charTarget.style.transition = 'opacity 0.25s ease';
+                    charTarget.style.opacity = '0';
+                }
+                setTimeout(() => {
+                    if (!isCompeting) return;
+                    nextCompetitionWord();
+                    if (charTarget) {
+                        charTarget.style.opacity = '1';
+                    }
+                }, 250);
+            }, 650);
+        }
+
+        function renderCompMistakeResult() {
+            const container = document.getElementById('comp-character-target');
+            if (!container || !compCurrentChar) return;
+            const completedCount = compCompletedStrokes;
+            const gridWidth = document.getElementById('comp-grid-container').clientWidth;
+            container.innerHTML = '';
+
+            // 載入字形筆畫資料，將已完成筆畫渲染為黑色，未完成筆畫渲染為紅色
+            HanziWriter.loadCharacterData(compCurrentChar, { charDataLoader: twMoeCharDataLoader }).then(charData => {
+                if (!charData || !charData.strokes) return;
+                const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                svg.setAttribute('width', gridWidth);
+                svg.setAttribute('height', gridWidth);
+
+                const group = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+                const transformData = HanziWriter.getScalingTransform(gridWidth, gridWidth, 15);
+                group.setAttribute('transform', transformData.transform);
+
+                charData.strokes.forEach((strokePath, idx) => {
+                    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+                    path.setAttribute('d', strokePath);
+                    path.setAttribute('fill', idx < completedCount ? '#2C3E50' : '#E53E3E');
+                    group.appendChild(path);
+                });
+
+                svg.appendChild(group);
+                container.appendChild(svg);
+            }).catch(err => console.warn('載入錯誤結果筆畫失敗:', err));
+        }
+
+        function endCompetition(isAllClear) {
+            isCompeting = false;
+            if (compWriter) {
+                compWriter.cancelQuiz();
+            }
+            if (!isAllClear) {
+                renderCompMistakeResult();
+            }
+            const msg = isAllClear 
+                ? `🔥 完全破關！累計錯誤 ${compMistakes} 次`
+                : `💥 累計錯誤 3 次，競賽結束！`;
+            
+            updateCompFeedback(msg);
+            if (window.trackEvent) {
+                window.trackEvent('competition_end', {
+                    level: compLevel,
+                    score: compScore,
+                    all_clear: Boolean(isAllClear)
+                });
+            }
+            saveScoreToCloud(compScore, compLevel);
+        }
+
+        function updateCompFeedback(text) {
+            const fbText = document.getElementById('comp-feedback-text');
+            if (fbText) fbText.innerText = text;
+        }
+
+        // 成就字庫儲存與同步
+        // 成就字庫儲存與同步（僅限正式 Google 登入會員寫入雲端，未登入訪客僅存於記憶體）
+        async function saveToVault(char) {
+            unlockedVault.add(char);
+            const curLv = vaultLevels.get(char) || 0;
+            const nextLv = Math.min(MAX_CARD_LEVEL, curLv + 1);
+            vaultLevels.set(char, nextLv);
+            await ensureCharStrokeCounts([char]);
+            if (window.currentUser && !window.currentUser.isAnonymous && window.db) {
+                try {
+                    const userRef = window.doc(window.db, 'artifacts', window.appId, 'users', window.currentUser.uid, 'vault', 'data');
+                    const levelsObj = {};
+                    vaultLevels.forEach((lv, k) => { levelsObj[k] = lv; });
+                    await window.setDoc(userRef, {
+                        unlocked: Array.from(unlockedVault),
+                        levels: levelsObj
+                    }, { merge: true });
+                    await syncVaultLeaderboardRecord();
+                } catch(e) {
+                    console.log('Vault save error:', e);
+                }
+            }
+        }
+
+        async function syncVaultLeaderboardRecord() {
+            if (!window.currentUser || window.currentUser.isAnonymous || !window.db) return;
+            const arr = Array.from(unlockedVault);
+            const count = arr.length;
+            if (count === 0) return;
+            await ensureCharStrokeCounts(arr);
+            const { totalStars, starCounts } = computeVaultStarStats(arr);
+            const totalAtk = computeVaultTotalAtk(arr);
+            try {
+                const rankRef = window.doc(window.db, 'artifacts', window.appId, 'public', 'data', 'vault_leaderboard', window.currentUser.uid);
+                await window.setDoc(rankRef, {
+                    uid: window.currentUser.uid,
+                    name: window.currentUser.displayName || window.currentUser.email || '正式學員',
+                    count: count,
+                    stars: totalStars,
+                    totalAtk: totalAtk,
+                    starCounts: starCounts,
+                    badge: getVaultLevelBadge(totalStars),
+                    updatedAt: Date.now()
+                }, { merge: true });
+            } catch (e) {
+                console.warn('Vault leaderboard sync error:', e);
+            }
+        }
+
+        function listenVaultLeaderboard() {
+            if (!window.db || vaultLeaderboardUnsub) return;
+            try {
+                const colRef = window.collection(window.db, 'artifacts', window.appId, 'public', 'data', 'vault_leaderboard');
+                vaultLeaderboardUnsub = window.onSnapshot(colRef, (snapshot) => {
+                    const list = [];
+                    snapshot.forEach(docSnap => list.push(docSnap.data()));
+                    const top10 = list
+                        .filter(item => (item.count || 0) > 0)
+                        .sort((a, b) => {
+                            const tierA = getVaultLevelTier(a.stars || 0);
+                            const tierB = getVaultLevelTier(b.stars || 0);
+                            if (tierB !== tierA) return tierB - tierA;
+                            const atkDiff = (b.totalAtk || 0) - (a.totalAtk || 0);
+                            if (atkDiff !== 0) return atkDiff;
+                            return (b.stars || 0) - (a.stars || 0);
+                        })
+                        .slice(0, 10);
+                    renderVaultLeaderboard(top10);
+                }, (err) => console.warn('Vault leaderboard snapshot error:', err));
+            } catch (e) {}
+        }
+
+        function renderVaultLeaderboard(data) {
+            const container = document.getElementById('vault-leaderboard-list');
+            if (!container) return;
+            if (!data || data.length === 0) {
+                container.innerHTML = '<div class="text-center text-slate-400 py-3">尚無上榜紀錄</div>';
+                return;
+            }
+            container.innerHTML = data.map((item, idx) => {
+                const totalStars = item.stars || 0;
+                const totalAtk = Number(item.totalAtk || 0).toLocaleString('en-US');
+                const badgeText = getVaultLevelBadge(totalStars);
+                const rankLabel = `#${idx + 1}`;
+
+                return `
+                    <div class="flex flex-wrap items-center gap-x-1.5 gap-y-1 px-2.5 py-1.5 bg-white rounded-xl border border-slate-200/80 shadow-2xs text-slate-800">
+                        <span class="font-black text-amber-600 shrink-0">${rankLabel}</span>
+                        <span class="font-bold text-slate-900 truncate max-w-[90px] sm:max-w-[130px]">${item.name || '學員'}</span>
+                        <span class="text-slate-300 font-bold">｜</span>
+                        <span class="font-black text-amber-900 bg-amber-100/90 px-2 py-0.5 rounded-full shrink-0">${badgeText}</span>
+                        <span class="text-slate-300 font-bold">｜</span>
+                        <span class="font-black text-slate-700 shrink-0">總攻擊力⚔️ ${totalAtk}</span>
+                        <span class="text-slate-300 font-bold">｜</span>
+                        <span class="font-black text-rose-600 shrink-0">⭐ ${totalStars}</span>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        async function syncCloudVault() {
+            if (window.currentUser && !window.currentUser.isAnonymous && window.db) {
+                try {
+                    const userRef = window.doc(window.db, 'artifacts', window.appId, 'users', window.currentUser.uid, 'vault', 'data');
+                    const snap = await window.getDoc(userRef);
+                    if (snap.exists()) {
+                        const vData = snap.data() || {};
+                        if (Array.isArray(vData.unlocked)) {
+                            vData.unlocked.forEach(c => {
+                                unlockedVault.add(c);
+                                if (!vaultLevels.has(c)) vaultLevels.set(c, 1);
+                            });
+                        }
+                        if (vData.levels && typeof vData.levels === 'object') {
+                            Object.entries(vData.levels).forEach(([ch, lv]) => {
+                                const parsed = Math.max(1, Math.min(MAX_CARD_LEVEL, Number(lv) || 1));
+                                vaultLevels.set(ch, parsed);
+                            });
+                        }
+                    }
+                    if (unlockedVault.size > 0) {
+                        await ensureCharStrokeCounts(Array.from(unlockedVault));
+                        await syncVaultLeaderboardRecord();
+                    }
+                    if (currentTab === 'vault') renderVaultGrid();
+                } catch(e) {}
+            }
+        }
+
+        async function saveScoreToCloud(score, level) {
+            if (window.currentUser && !window.currentUser.isAnonymous && window.db) {
+                try {
+                    const docId = `${window.currentUser.uid}_${level}`;
+                    const leaderRef = window.doc(window.db, 'artifacts', window.appId, 'public', 'data', 'leaderboard', docId);
+                    const snap = await window.getDoc(leaderRef);
+                    const prevScore = snap.exists() ? (snap.data().score || 0) : 0;
+                    if (score >= prevScore) {
+                        await window.setDoc(leaderRef, {
+                            uid: window.currentUser.uid,
+                            name: window.currentUser.displayName || window.currentUser.email || '學童玩家',
+                            score: score,
+                            level: level,
+                            updatedAt: Date.now()
+                        }, { merge: true });
+                    }
+                } catch(e) {}
+            }
+        }
+
+        function listenLeaderboard() {
+            if (!window.db || leaderboardUnsub) return;
+            try {
+                const colRef = window.collection(window.db, 'artifacts', window.appId, 'public', 'data', 'leaderboard');
+                leaderboardUnsub = window.onSnapshot(colRef, (snapshot) => {
+                    let allList = [];
+                    snapshot.forEach(doc => allList.push(doc.data()));
+                    ['easy', 'medium', 'hard'].forEach(lvl => {
+                        const filtered = allList
+                            .filter(item => (item.level || 'easy') === lvl)
+                            .sort((a, b) => b.score - a.score)
+                            .slice(0, 10);
+                        renderLevelLeaderboard(`leaderboard-${lvl}`, filtered);
+                    });
+                }, (err) => console.warn('Leaderboard snapshot error:', err));
+            } catch(e) {}
+        }
+
+        function renderLevelLeaderboard(containerId, data) {
+            const container = document.getElementById(containerId);
+            if (!container) return;
+            if (!data || data.length === 0) {
+                container.innerHTML = '<div class="text-center text-slate-400 py-3">尚無紀錄</div>';
+                return;
+            }
+            container.innerHTML = data.map((item, index) => `
+                <div class="flex items-center justify-between p-1.5 bg-slate-50 rounded-lg border border-slate-100">
+                    <span class="font-black text-slate-600 w-5">#${index + 1}</span>
+                    <span class="font-bold text-slate-800 flex-1 truncate px-1">${item.name}</span>
+                    <span class="font-black text-child-pink shrink-0">${item.score} 分</span>
+                </div>
+            `).join('');
+        }
+
+        function renderVaultGrid() {
+            const grid = document.getElementById('vault-grid');
+            const arr = Array.from(unlockedVault);
+            document.getElementById('vault-count').innerText = arr.length;
+
+            const { totalStars, starCounts } = computeVaultStarStats(arr);
+            const badge = document.getElementById('vault-badge');
+            badge.innerText = getVaultLevelBadge(totalStars);
+
+            const totalStarsEl = document.getElementById('vault-total-stars');
+            if (totalStarsEl) totalStarsEl.innerText = `${totalStars} ⭐`;
+
+            const legendCountEl = document.getElementById('vault-legend-count');
+            if (legendCountEl) legendCountEl.innerText = `👑 ${starCounts[5] || 0} 隻`;
+
+            // 若還有字尚未取得筆畫數或部首，先非同步查詢完成後自動重繪與同步雲端星數
+            const hasPending = arr.some(c => typeof charStrokeCountCache[c] !== 'number' || typeof charRadicalCache[c] !== 'string');
+            if (hasPending) {
+                ensureCharFullMetadata(arr).then(async (updated) => {
+                    if (updated) {
+                        await syncVaultLeaderboardRecord();
+                        if (currentTab === 'vault') renderVaultGrid();
+                    }
+                });
+            }
+
+            if (arr.length === 0) {
+                grid.innerHTML = '<div class="text-center text-xs font-bold text-slate-400 py-6">尚未捕獲漢字怪獸，快去「挑戰」試試看吧！</div>';
+                return;
+            }
+
+            // 記錄加入先後順序索引，供筆畫數相同時排序使用
+            const orderMap = new Map();
+            arr.forEach((c, idx) => orderMap.set(c, idx));
+
+            // 定義 6 個展示區塊：5★ 到 1★，最後為謎之怪獸 (0)
+            const sections = [
+                {
+                    star: 5,
+                    titleHtml: '👑 傳說級怪獸 <span class="text-amber-500 drop-shadow-[0_1px_1px_rgba(120,53,15,0.45)] tracking-wider">★★★★★</span>',
+                    headerClass: 'bg-gradient-to-r from-amber-100 via-yellow-50 to-amber-200/80 text-slate-900 border-amber-400 shadow-xs',
+                    cardClass: 'monster-card-5',
+                    textClass: 'text-slate-950',
+                    emptyText: '尚未捕獲傳說級怪獸，挑戰 18 畫以上漢字吧！'
+                },
+                {
+                    star: 4,
+                    titleHtml: '<svg class="w-5 h-5 inline-block shrink-0 drop-shadow-2xs" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M7.5 3.5H16.5L21 9.5L12 20.5L3 9.5L7.5 3.5Z" fill="#E11D48" stroke="#881337" stroke-width="1.5" stroke-linejoin="round"/><path d="M7.5 3.5L9.5 9.5L12 20.5L14.5 9.5L16.5 3.5" stroke="#FDA4AF" stroke-width="1.1" stroke-linejoin="round"/><path d="M3 9.5H21" stroke="#FDA4AF" stroke-width="1.1"/><path d="M9.5 9.5L12 3.5L14.5 9.5H9.5Z" fill="#FB7185" fill-opacity="0.75"/></svg> 史詩級怪獸 <span class="text-rose-600 drop-shadow-[0_1px_1px_rgba(159,18,57,0.3)] tracking-wider">★★★★</span>',
+                    headerClass: 'bg-gradient-to-r from-rose-100 via-red-50 to-rose-200/80 text-slate-900 border-rose-400 shadow-xs',
+                    cardClass: 'monster-card-4',
+                    textClass: 'text-rose-950',
+                    emptyText: '尚未捕獲史詩級怪獸'
+                },
+                {
+                    star: 3,
+                    titleHtml: '<svg class="w-5 h-5 inline-block shrink-0 drop-shadow-2xs" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M14.5 3C17.5 3 20 4.5 20 7.2C20 8.8 18.8 9.8 17 10H15.5V11.5H17.5C18.1 11.5 18.5 11.9 18.5 12.5C18.5 13.1 18.1 13.5 17.5 13.5H14.8L14.2 17.5H16C16.6 17.5 17 17.9 17 18.5V19.5C17 20.1 16.6 20.5 16 20.5H12.2L11.5 17H9.5L8.8 20.5H5.5C4.9 20.5 4.5 20.1 4.5 19.5V18.5C4.5 17.9 4.9 17.5 5.5 17.5H6.5L7.5 13.5C5 13.2 3 11.5 2.5 9C3.8 9.8 5.5 10 7.2 9.5L10.5 5.5C11.5 4 12.8 3 14.5 3Z" fill="#0284C7" stroke="#075985" stroke-width="1.3" stroke-linejoin="round"/><circle cx="16.2" cy="5.8" r="1.1" fill="#F0F9FF"/></svg> 霸王級怪獸 <span class="text-sky-600 drop-shadow-[0_1px_1px_rgba(3,105,161,0.3)] tracking-wider">★★★</span>',
+                    headerClass: 'bg-gradient-to-r from-sky-100 via-blue-50 to-sky-200/80 text-slate-900 border-sky-400 shadow-xs',
+                    cardClass: 'monster-card-3',
+                    textClass: 'text-sky-950',
+                    emptyText: '尚未捕獲霸王級怪獸'
+                },
+                {
+                    star: 2,
+                    titleHtml: '<svg class="w-5 h-5 inline-block shrink-0 drop-shadow-2xs" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 2.5L4.5 5.8V11.5C4.5 16.3 7.7 20.6 12 22C16.3 20.6 19.5 16.3 19.5 11.5V5.8L12 2.5Z" fill="#10B981" stroke="#065F46" stroke-width="1.5" stroke-linejoin="round"/><path d="M12 5.2V19.2C14.8 18 16.8 15 16.8 11.5V7.3L12 5.2Z" fill="#6EE7B7" fill-opacity="0.55"/></svg> 先鋒級怪獸 <span class="text-emerald-600 drop-shadow-[0_1px_1px_rgba(6,95,70,0.3)] tracking-wider">★★</span>',
+                    headerClass: 'bg-gradient-to-r from-emerald-100 via-green-50 to-emerald-200/80 text-slate-900 border-emerald-400 shadow-xs',
+                    cardClass: 'monster-card-2',
+                    textClass: 'text-emerald-950',
+                    emptyText: '尚未捕獲先鋒級怪獸'
+                },
+                {
+                    star: 1,
+                    titleHtml: '<svg class="w-5 h-5 inline-block shrink-0 drop-shadow-2xs" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><ellipse cx="6.2" cy="8.5" rx="1.9" ry="2.6" transform="rotate(-18 6.2 8.5)" fill="#64748B"/><ellipse cx="10.2" cy="5.8" rx="1.9" ry="2.7" transform="rotate(-6 10.2 5.8)" fill="#64748B"/><ellipse cx="14.5" cy="6" rx="1.9" ry="2.7" transform="rotate(8 14.5 6)" fill="#64748B"/><ellipse cx="18.2" cy="9" rx="1.8" ry="2.5" transform="rotate(20 18.2 9)" fill="#64748B"/><path d="M12 11C8.8 11 6.5 13.6 6.5 16.4C6.5 18.4 8 19.8 9.8 19.8C10.8 19.8 11.3 19.3 12 19.3C12.7 19.3 13.2 19.8 14.2 19.8C16 19.8 17.5 18.4 17.5 16.4C17.5 13.6 15.2 11 12 11Z" fill="#64748B"/></svg> 寵物級怪獸 <span class="text-slate-500 drop-shadow-[0_1px_1px_rgba(71,85,105,0.25)] tracking-wider">★</span>',
+                    headerClass: 'bg-gradient-to-r from-slate-200 via-slate-50 to-slate-300/80 text-slate-900 border-slate-400 shadow-xs',
+                    cardClass: 'monster-card-1',
+                    textClass: 'text-slate-900',
+                    emptyText: '尚未捕獲寵物級怪獸'
+                },
+                {
+                    star: 0,
+                    titleHtml: '🌌 謎之怪獸 <span class="text-indigo-600 tracking-wider">✦</span>',
+                    headerClass: 'bg-gradient-to-r from-indigo-100 via-purple-50 to-indigo-200/80 text-slate-900 border-indigo-300 shadow-xs',
+                    cardClass: 'monster-card-mystery',
+                    textClass: 'text-indigo-50',
+                    emptyText: '尚未發現謎之怪獸'
+                }
+            ];
+
+            grid.innerHTML = sections.map(sec => {
+                // 篩選出屬於該星等區塊的漢字，並依「筆畫由大到小，筆畫相同依加入順序」排序
+                const items = arr
+                    .filter(c => getCharStarRating(charStrokeCountCache[c]) === sec.star)
+                    .sort((a, b) => {
+                        const sa = typeof charStrokeCountCache[a] === 'number' && charStrokeCountCache[a] > 0 ? charStrokeCountCache[a] : -1;
+                        const sb = typeof charStrokeCountCache[b] === 'number' && charStrokeCountCache[b] > 0 ? charStrokeCountCache[b] : -1;
+                        if (sa !== sb) return sb - sa;
+                        return orderMap.get(a) - orderMap.get(b);
+                    });
+
+                const cardsHtml = items.length > 0
+                    ? `<div class="grid grid-cols-4 sm:grid-cols-5 gap-2 pt-1">
+                        ${items.map(char => {
+                            const stats = getMonsterStats(char);
+                            const lv = Math.max(1, Math.min(MAX_CARD_LEVEL, vaultLevels.get(char) || 1));
+                            let outerBorderCls = '';
+                            let innerFoilCls = '';
+                            let innerFrameHtml = '';
+                            let auraHtml = '';
+                            let animCardCls = '';
+                            let ribbonCls = 'bg-slate-700 text-white border-white/80';
+
+                            if (lv >= 10) {
+                                animCardCls = 'vault-card-anim';
+                                outerBorderCls = `royal-crown-border-${sec.star}`;
+                                innerFoilCls = 'foil-lv10';
+                                innerFrameHtml = `<div class="crown-inner-frame crown-inner-frame-${sec.star} z-10"></div>`;
+                                auraHtml = `<div class="royal-aura-layer royal-aura-${sec.star}"></div>`;
+                                ribbonCls = 'bg-gradient-to-r from-purple-600 via-fuchsia-500 to-amber-500 text-white border-amber-200 shadow-xs';
+                            } else if (lv >= 6) {
+                                animCardCls = 'vault-card-anim';
+                                innerFoilCls = 'foil-lv6';
+                                ribbonCls = 'bg-gradient-to-r from-orange-500 to-rose-600 text-white border-amber-200 shadow-xs';
+                            } else if (lv >= 3) {
+                                animCardCls = 'vault-card-anim';
+                                innerFoilCls = 'foil-lv3';
+                                ribbonCls = 'bg-gradient-to-r from-emerald-500 to-cyan-500 text-white border-emerald-100 shadow-xs';
+                            }
+
+                            return `
+                            <div onclick="previewVaultChar('${char}')" class="btn-3d ${sec.cardClass} ${outerBorderCls} ${animCardCls} relative p-1.5 rounded-xl flex flex-col items-center justify-between cursor-pointer hover:brightness-105 transition-transform min-h-[104px] sm:min-h-[112px]">
+                                ${auraHtml}
+                                ${innerFrameHtml}
+                                <div class="${innerFoilCls} absolute inset-0 rounded-[10px] overflow-hidden pointer-events-none"></div>
+                                <div class="w-full flex items-center justify-between text-[11px] sm:text-xs font-black leading-none z-10">
+                                    <span class="bg-white/85 px-1.5 py-0.5 rounded-md shadow-2xs" title="${stats.attrName}屬性（部首：${stats.radical}）">${stats.attrIcon}</span>
+                                    <span class="text-[10px] font-bold opacity-75 ${sec.textClass}">${stats.radical}部</span>
+                                </div>
+                                <div class="vault-brush-font text-3xl sm:text-4xl ${sec.textClass} select-none my-0.5 z-10">${char}</div>
+                                <span class="${ribbonCls} border text-[9px] font-black px-2 py-0.2 rounded-full leading-tight -mt-0.5 mb-0.5 z-10 tracking-wide">
+                                    LV.${lv}
+                                </span>
+                                <div class="w-full bg-slate-900/80 text-amber-200 text-[10px] sm:text-[11px] font-black px-1 py-0.5 rounded-md text-center tracking-tight truncate z-10">
+                                    ${stats.atkText}
+                                </div>
+                            </div>
+                        `;}).join('')}
+                       </div>`
+                    : `<div class="text-center text-[11px] font-bold text-slate-400 py-2">${sec.emptyText}</div>`;
+
+                return `
+                    <div class="bg-white/90 rounded-2xl border border-slate-200/90 p-2.5 shadow-2xs flex flex-col gap-2">
+                        <div class="flex items-center justify-between px-3 py-2.5 min-h-[44px] rounded-xl border text-sm sm:text-base font-black ${sec.headerClass}">
+                            <span class="flex items-center gap-1.5 flex-wrap">${sec.titleHtml}</span>
+                            <span class="bg-slate-900/10 text-slate-900 px-2.5 py-0.5 rounded-full text-xs sm:text-sm shrink-0">${items.length} 隻</span>
+                        </div>
+                        ${cardsHtml}
+                    </div>
+                `;
+            }).join('');
+
+            // 啟動視窗外自動暫停動畫的 IntersectionObserver
+            initVaultCardObserver(grid);
+        }
+
+        function initVaultCardObserver(scrollRoot) {
+            if (vaultCardObserver) {
+                vaultCardObserver.disconnect();
+            }
+            if (!('IntersectionObserver' in window) || !scrollRoot) {
+                document.querySelectorAll('.vault-card-anim').forEach(el => el.classList.add('is-visible'));
+                return;
+            }
+            vaultCardObserver = new IntersectionObserver((entries) => {
+                entries.forEach(entry => {
+                    if (entry.isIntersecting) {
+                        entry.target.classList.add('is-visible');
+                    } else {
+                        entry.target.classList.remove('is-visible');
+                    }
+                });
+            }, {
+                root: scrollRoot,
+                rootMargin: '40px 0px',
+                threshold: 0.01
+            });
+            scrollRoot.querySelectorAll('.vault-card-anim').forEach(el => vaultCardObserver.observe(el));
+        }
+
+        function previewVaultChar(char) {
+            switchTab('tab-practice');
+            document.getElementById('char-input').value = char;
+            loadCharacter(char);
+        }
+
+        function handleInputChar(val) {
+            const trimmed = val.trim();
+            if (trimmed.length > 0) {
+                const char = trimmed.charAt(trimmed.length - 1);
+                if (/^[\u4e00-\u9fa5]$/.test(char) && window.trackEvent) {
+                    window.trackEvent('char_search', { char: char, mode: currentTab });
+                }
+                loadCharacter(char);
+            } else {
+                updatePromptByInput();
+            }
+        }
+
+        function updatePromptByInput() {
+            const val = document.getElementById('char-input').value.trim();
+            const isChinese = /^[\u4e00-\u9fa5]$/.test(val);
+
+            if (!val || !isChinese) {
+                updateFeedback('請搜尋一隻漢字怪獸。');
+            } else {
+                if (currentTab === 'practice') {
+                    updateFeedback('點擊「跟寫、示範」，練習筆順書寫喔!');
+                } else if (currentTab === 'challenge') {
+                    updateFeedback(`總共3次錯誤機會 ｜ 累計錯誤 ${challengeMistakes} / 3 次`);
+                }
+            }
+        }
+
+        function resizeCanvas() {
+            const container = document.getElementById('grid-container');
+            if (!container || !canvas) return;
+            const rect = container.getBoundingClientRect();
+            canvas.width = rect.width;
+            canvas.height = rect.height;
+            clearUserCanvas();
+        }
+
+        function clearAllContent() {
+            currentChar = '';
+            challengeMistakes = 0;
+            document.getElementById('char-input').value = '';
+            document.getElementById('character-target').innerHTML = '';
+            const grid = document.getElementById('grid-container');
+            if (grid) grid.classList.remove('grid-blink-once');
+            clearUserCanvas();
+            writer = null;
+            updatePromptByInput();
+            updateMonsterStatsBadge('', 'learning-monster-stats');
+        }
+
+        function animateCharacter() {
+            if (!writer) return;
+            isPaused = false;
+            isAnimating = true;
+            updateSpeedBtnIcons();
+            writer.animateCharacter({ 
+                onComplete: () => {
+                    isPaused = false;
+                    isAnimating = false;
+                    updateSpeedBtnIcons();
+                    speakCharacter(); // 筆順播放完畢後自動發音一次
+                } 
+            });
+        }
+
+        // 整合點擊「慢寫」與「快寫」按鈕的播放與暫停邏輯
+        function toggleSpeedPlay(speed) {
+            if (!writer) return;
+
+            const isSameSpeed = (strokeSpeed === speed);
+
+            // 狀況 1: 若點擊同一個速度按鈕且目前正在播放中 -> 暫停播放
+            if (isSameSpeed && isAnimating && !isPaused) {
+                writer.pauseAnimation();
+                isPaused = true;
+                isAnimating = false;
+                updateSpeedBtnIcons();
+                return;
+            }
+
+            // 狀況 2: 若點擊同一個速度按鈕且目前處於暫停狀態 -> 繼續播放
+            if (isSameSpeed && isPaused) {
+                writer.resumeAnimation();
+                isPaused = false;
+                isAnimating = true;
+                updateSpeedBtnIcons();
+                return;
+            }
+
+            // 狀況 3: 切換不同速度或未播放狀態 -> 載入並開始新速度播放
+            strokeSpeed = speed;
+            isPaused = false;
+            if (currentChar) {
+                loadCharacter(currentChar);
+                setTimeout(() => {
+                    animateCharacter();
+                }, 100);
+            }
+        }
+
+        // 更新慢寫與快寫按鈕的播放/暫停圖示 (▶ / ❚❚)
+        function updateSpeedBtnIcons() {
+            const iconSlow = document.getElementById('icon-slow');
+            const iconFast = document.getElementById('icon-fast');
+
+            if (!iconSlow || !iconFast) return;
+
+            // 先全部還原為播放圖示 (▶)
+            iconSlow.className = 'fa-solid fa-play text-xs';
+            iconFast.className = 'fa-solid fa-play text-xs';
+
+            // 若目前正在播放中，將當前速度的按鈕切換為暫停圖示 (❚❚)
+            if (isAnimating && !isPaused) {
+                if (strokeSpeed === 0.4) {
+                    iconSlow.className = 'fa-solid fa-pause text-xs';
+                } else if (strokeSpeed === 1) {
+                    iconFast.className = 'fa-solid fa-pause text-xs';
+                }
+            }
+        }
+
+        function initDrawingListeners() {
+            const getPos = (e) => {
+                const rect = canvas.getBoundingClientRect();
+                const clientX = e.touches && e.touches.length > 0 ? e.touches[0].clientX : e.clientX;
+                const clientY = e.touches && e.touches.length > 0 ? e.touches[0].clientY : e.clientY;
+                return { x: clientX - rect.left, y: clientY - rect.top };
+            };
+
+            const startDraw = (e) => {
+                if (currentTab !== 'practice') return;
+                isDrawing = true;
+                const pos = getPos(e);
+                ctx.beginPath();
+                ctx.moveTo(pos.x, pos.y);
+                ctx.strokeStyle = brushColor;
+                ctx.lineWidth = brushSize;
+                ctx.lineCap = 'round';
+                ctx.lineJoin = 'round';
+            };
+
+            const draw = (e) => {
+                if (!isDrawing || currentTab !== 'practice') return;
+                if (e.cancelable) e.preventDefault();
+                const pos = getPos(e);
+                ctx.lineTo(pos.x, pos.y);
+                ctx.stroke();
+            };
+
+            const stopDraw = () => { 
+                if (isDrawing) {
+                    ctx.closePath();
+                    isDrawing = false; 
+                }
+            };
+
+            canvas.addEventListener('mousedown', startDraw);
+            canvas.addEventListener('mousemove', draw);
+            canvas.addEventListener('mouseup', stopDraw);
+            canvas.addEventListener('mouseleave', stopDraw);
+
+            canvas.addEventListener('touchstart', startDraw, { passive: false });
+            canvas.addEventListener('touchmove', draw, { passive: false });
+            canvas.addEventListener('touchend', stopDraw);
+            canvas.addEventListener('touchcancel', stopDraw);
+        }
+
+        function setBrushColor(color, btnEl) {
+            brushColor = color;
+            document.querySelectorAll('#color-picker-group .color-btn').forEach(b => b.classList.remove('ring-2', 'ring-slate-900'));
+            if (btnEl) btnEl.classList.add('ring-2', 'ring-slate-900');
+        }
+
+        function setBrushSize(size, btnEl) {
+            brushSize = size;
+            document.querySelectorAll('#size-picker-group .size-btn').forEach(b => b.classList.remove('ring-2', 'ring-slate-900'));
+            if (btnEl) btnEl.classList.add('ring-2', 'ring-slate-900');
+        }
+
+        function clearUserCanvas() {
+            if (ctx && canvas) {
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+            }
+        }
+
+        function speakCharacter(targetChar) {
+            const char = targetChar || currentChar || document.getElementById('char-input').value.trim() || '永';
+            if ('speechSynthesis' in window) {
+                window.speechSynthesis.cancel(); // 停止先前發音
+                const utterance = new SpeechSynthesisUtterance(char);
+                utterance.lang = 'zh-TW';
+                utterance.rate = 0.75; // 稍微放慢速度適合兒童聽讀
+                window.speechSynthesis.speak(utterance);
+            }
+        }
+
+        function updateFeedback(text, colorClass = 'text-child-blue') {
+            const fbText = document.getElementById('feedback-text');
+            if (fbText) {
+                fbText.innerText = text;
+                fbText.className = `text-sm sm:text-base font-black tracking-wide ${colorClass}`;
+            }
+        }
+
+        function handleQuizSuccessEffects() {
+            // 慶祝效果 (粒子動畫，與競賽分頁成功效果一致)
+            const target = document.getElementById('grid-container');
+            if (!target) return;
+            const colors = ['#FFDE59', '#FF4aba', '#415acc', '#1bd2b2', '#FF914D'];
+            for (let i = 0; i < 24; i++) {
+                const particle = document.createElement('div');
+                particle.className = 'confetti-particle';
+                particle.style.backgroundColor = colors[Math.floor(Math.random() * colors.length)];
+                particle.style.left = '50%';
+                particle.style.top = '50%';
+                particle.style.width = `${Math.random() * 8 + 6}px`;
+                particle.style.height = `${Math.random() * 8 + 6}px`;
+                const tx = (Math.random() - 0.5) * 260;
+                const ty = (Math.random() - 0.5) * 260;
+                const rot = Math.random() * 360;
+                particle.style.setProperty('--tx', `${tx}px`);
+                particle.style.setProperty('--ty', `${ty}px`);
+                particle.style.setProperty('--rot', `${rot}deg`);
+                target.appendChild(particle);
+                setTimeout(() => particle.remove(), 1200);
+            }
+        }
+
+        // =========================================================================
+        // 補全遺漏之核心初始化、分頁切換、怪獸屬性戰力與星等計算函式
+        // =========================================================================
+        window.showAuthNotice = function(msg) {
+            const banner = document.getElementById('auth-notice-banner');
+            const textEl = document.getElementById('auth-notice-text');
+            if (banner && textEl) {
+                textEl.innerText = msg;
+                banner.classList.remove('hidden');
+            }
+        };
+
+        window.resetLocalUserVault = function() {
+            unlockedVault.clear();
+            vaultLevels.clear();
+            if (currentTab === 'vault') renderVaultGrid();
+        };
+
+        window.onUserLogin = async function(user) {
+            const userDisplay = document.getElementById('user-display');
+            const btnLogin = document.getElementById('btn-google-login');
+            const btnLogout = document.getElementById('btn-google-logout');
+            if (!user.isAnonymous) {
+                if (userDisplay) userDisplay.innerText = `🎓 ${user.displayName || user.email || '學員'}`;
+                if (btnLogin) btnLogin.classList.add('hidden');
+                if (btnLogout) btnLogout.classList.remove('hidden');
+            } else {
+                if (userDisplay) userDisplay.innerText = '👤 訪客模式';
+                if (btnLogin) btnLogin.classList.remove('hidden');
+                if (btnLogout) btnLogout.classList.add('hidden');
+            }
+            await syncCloudVault();
+            if (window.loadCloudWordBanks) await window.loadCloudWordBanks();
+            if (window.listenSystemAnnouncement) window.listenSystemAnnouncement();
+            if (window.listenLeaderboard) window.listenLeaderboard();
+            if (window.listenVaultLeaderboard) window.listenVaultLeaderboard();
+        };
+
+        // 即時監聽 Firebase 系統公告（路徑：artifacts/{appId}/public/data/config/announcement）
+        window.listenSystemAnnouncement = function() {
+            if (!window.db || !window.doc || !window.onSnapshot || announcementUnsub) return;
+            try {
+                const annRef = window.doc(window.db, 'artifacts', window.appId, 'public', 'data', 'config', 'announcement');
+                announcementUnsub = window.onSnapshot(annRef, (snap) => {
+                    const boxEl = document.getElementById('guide-announcement-box');
+                    const textEl = document.getElementById('guide-announcement-text');
+                    if (!boxEl || !textEl) return;
+
+                    if (snap.exists()) {
+                        const data = snap.data() || {};
+                        const isActive = data.active === true;
+                        const message = String(data.message || '').trim();
+                        if (isActive && message) {
+                            textEl.innerText = message;
+                            boxEl.classList.remove('hidden');
+                        } else {
+                            boxEl.classList.add('hidden');
+                        }
+                    } else {
+                        boxEl.classList.add('hidden');
+                    }
+                }, (err) => console.warn('Announcement snapshot error:', err));
+            } catch (e) {}
+        };
+
+        // 將雲端題庫欄位（支援逐字陣列、含頓號/逗號分隔字串的陣列，或整串 string）自動過濾標點並拆為不重複單一中文字陣列
+        function parseCloudWordBankField(rawField) {
+            if (rawField === null || rawField === undefined) return [];
+            const flattenToStrings = (val) => {
+                if (Array.isArray(val)) {
+                    return val.map(flattenToStrings).join('');
+                }
+                if (typeof val === 'object') {
+                    return Object.values(val).map(flattenToStrings).join('');
+                }
+                return String(val);
+            };
+            const rawText = flattenToStrings(rawField);
+            const matches = rawText.match(/[\u4e00-\u9fa5]/g) || [];
+            return Array.from(new Set(matches));
+        }
+
+        window.loadCloudWordBanks = async function() {
+            if (!window.db) return { loaded: false, reason: 'DB未連線' };
+            try {
+                const bankRef = window.doc(window.db, 'artifacts', window.appId, 'public', 'data', 'config', 'word_banks');
+                const snap = await window.getDoc(bankRef);
+                if (snap.exists()) {
+                    const data = snap.data() || {};
+                    let anyUpdated = false;
+                    ['easy', 'medium', 'hard'].forEach(lvl => {
+                        const rawField = data[lvl] !== undefined
+                            ? data[lvl]
+                            : (data[lvl.toUpperCase()] !== undefined
+                                ? data[lvl.toUpperCase()]
+                                : data[lvl.charAt(0).toUpperCase() + lvl.slice(1)]);
+                        const parsedChars = parseCloudWordBankField(rawField);
+                        if (parsedChars.length > 0) {
+                            WORD_BANKS[lvl] = parsedChars;
+                            anyUpdated = true;
+                        }
+                    });
+                    return anyUpdated ? { loaded: true } : { loaded: false, reason: '雲端題庫無有效中文字' };
+                }
+                return { loaded: false, reason: '無雲端自訂題庫' };
+            } catch (e) {
+                return { loaded: false, reason: e.message || '讀取失敗' };
+            }
+        };
+
+        function openGameGuide() {
+            const modal = document.getElementById('game-guide-modal');
+            if (modal) modal.classList.remove('hidden');
+        }
+
+        function closeGameGuide() {
+            const modal = document.getElementById('game-guide-modal');
+            if (modal) modal.classList.add('hidden');
+        }
+
+        function switchTab(tabId) {
+            const targetName = tabId.replace('tab-', '');
+            currentTab = targetName;
+            if (window.trackEvent) {
+                window.trackEvent('tab_view', { tab_name: targetName });
+            }
+
+            if (isCompeting && targetName !== 'competition') {
+                quitCompetition();
+            }
+
+            // 更新分頁按鈕樣式
+            const navMap = {
+                practice: document.getElementById('nav-practice'),
+                challenge: document.getElementById('nav-challenge'),
+                competition: document.getElementById('nav-competition'),
+                vault: document.getElementById('nav-vault')
+            };
+            Object.entries(navMap).forEach(([key, btn]) => {
+                if (!btn) return;
+                if (key === targetName) {
+                    btn.className = 'tab-btn btn-3d py-3 px-1 rounded-xl font-black text-sm sm:text-base bg-child-blue text-white border border-blue-600 flex items-center justify-center gap-1';
+                } else {
+                    btn.className = 'tab-btn btn-3d py-3 px-1 rounded-xl font-black text-sm sm:text-base bg-slate-100 text-slate-700 border border-slate-300 flex items-center justify-center gap-1';
+                }
+            });
+
+            const mainView = document.getElementById('main-learning-view');
+            const compView = document.getElementById('tab-competition-view');
+            const vaultView = document.getElementById('tab-vault-view');
+
+            if (targetName === 'practice' || targetName === 'challenge') {
+                mainView.classList.remove('hidden');
+                compView.classList.add('hidden');
+                vaultView.classList.add('hidden');
+                toggleChallengeUIDisabled(targetName === 'challenge');
+                resizeCanvas();
+                if (currentChar) {
+                    loadCharacter(currentChar);
+                } else {
+                    updatePromptByInput();
+                }
+            } else if (targetName === 'competition') {
+                mainView.classList.add('hidden');
+                compView.classList.remove('hidden');
+                vaultView.classList.add('hidden');
+            } else if (targetName === 'vault') {
+                mainView.classList.add('hidden');
+                compView.classList.add('hidden');
+                vaultView.classList.remove('hidden');
+                renderVaultGrid();
+            }
+        }
+
+        function getCharStarRating(strokes) {
+            if (typeof strokes !== 'number' || strokes <= 0) return 0;
+            if (strokes >= 18) return 5;
+            if (strokes >= 14) return 4;
+            if (strokes >= 10) return 3;
+            if (strokes >= 6) return 2;
+            return 1;
+        }
+
+        function computeVaultStarStats(chars) {
+            let totalStars = 0;
+            const starCounts = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0, 0: 0 };
+            for (const ch of chars) {
+                const s = getCharStarRating(charStrokeCountCache[ch]);
+                starCounts[s] = (starCounts[s] || 0) + 1;
+                totalStars += s;
+            }
+            return { totalStars, starCounts };
+        }
+
+        function computeVaultTotalAtk(chars) {
+            let totalAtk = 0;
+            for (const ch of chars) {
+                const stats = getMonsterStats(ch);
+                const atkNum = Number(stats.atkText);
+                if (!Number.isNaN(atkNum) && atkNum > 0) {
+                    totalAtk += atkNum;
+                }
+            }
+            return totalAtk;
+        }
+
+        function getVaultLevelTier(totalStars) {
+            if (totalStars >= 2000) return 10;
+            if (totalStars >= 1600) return 9;
+            if (totalStars >= 1300) return 8;
+            if (totalStars >= 1000) return 7;
+            if (totalStars >= 700) return 6;
+            if (totalStars >= 400) return 5;
+            if (totalStars >= 200) return 4;
+            if (totalStars >= 100) return 3;
+            if (totalStars >= 50) return 2;
+            return 1;
+        }
+
+        // 依據累計獲得的星星總數回傳 10 階稱號徽章（由高到低）
+        function getVaultLevelBadge(totalStars) {
+            if (totalStars >= 2000) return '漢字大帝 👑';
+            if (totalStars >= 1600) return '漢字統帥 🎖️';
+            if (totalStars >= 1300) return '漢字將軍 ⚔️';
+            if (totalStars >= 1000) return '漢字英雄 🦸';
+            if (totalStars >= 700) return '漢字宗師 🐉';
+            if (totalStars >= 400) return '漢字大師 🏆';
+            if (totalStars >= 200) return '漢字達人 🔥';
+            if (totalStars >= 100) return '漢字好手 🌟';
+            if (totalStars >= 50) return '漢字學徒 📘';
+            return '漢字小菜鳥 🐣';
+        }
+
+        function getAttributeByRadical(radical) {
+            const norm = normalizeRadical(radical);
+            for (const key of ['fire', 'water', 'wood', 'metal', 'earth', 'wind', 'god', 'ice', 'king', 'beast', 'spirit']) {
+                if (MONSTER_ATTRIBUTE_RULES[key].radicals.includes(norm)) {
+                    return MONSTER_ATTRIBUTE_RULES[key];
+                }
+            }
+            return MONSTER_ATTRIBUTE_RULES.defaultAttr;
+        }
+
+        function getMonsterStats(char) {
+            const moeInfo = MOE_DICT_MAP[char];
+            const strokes = moeInfo ? moeInfo.strokes : (charStrokeCountCache[char] || 0);
+            const radical = moeInfo ? moeInfo.radical : (charRadicalCache[char] || '無');
+            const attr = getAttributeByRadical(radical);
+            const lv = Math.max(1, Math.min(MAX_CARD_LEVEL, vaultLevels.get(char) || 1));
+            const baseAtk = strokes > 0 ? (strokes * 105 * attr.multiplier) : 0;
+            const atkVal = baseAtk > 0 ? Math.round(baseAtk * Math.pow(CARD_LEVEL_ATK_FACTOR, lv - 1)) : 0;
+            return {
+                radical,
+                strokes,
+                level: lv,
+                attrName: attr.name,
+                attrIcon: attr.icon,
+                badgeClass: attr.badgeClass,
+                atkText: atkVal > 0 ? `${atkVal}` : '--'
+            };
+        }
+
+        async function ensureCharStrokeCounts(chars) {
+            return ensureCharFullMetadata(chars);
+        }
+
+        async function ensureCharFullMetadata(chars) {
+            let updated = false;
+            for (const ch of chars) {
+                if (MOE_DICT_MAP[ch]) {
+                    if (charStrokeCountCache[ch] !== MOE_DICT_MAP[ch].strokes) {
+                        charStrokeCountCache[ch] = MOE_DICT_MAP[ch].strokes;
+                        updated = true;
+                    }
+                    if (charRadicalCache[ch] !== MOE_DICT_MAP[ch].radical) {
+                        charRadicalCache[ch] = MOE_DICT_MAP[ch].radical;
+                        updated = true;
+                    }
+                    continue;
+                }
+                if (typeof charRadicalCache[ch] !== 'string') {
+                    const rad = await loadMmaRadicalFallback(ch);
+                    charRadicalCache[ch] = rad;
+                    updated = true;
+                }
+                if (typeof charStrokeCountCache[ch] !== 'number') {
+                    await new Promise(resolve => {
+                        twMoeCharDataLoader(ch, (data) => {
+                            if (data && Array.isArray(data.strokes)) {
+                                charStrokeCountCache[ch] = data.strokes.length;
+                                updated = true;
+                            }
+                            resolve();
+                        }, () => resolve());
+                    });
+                }
+            }
+            return updated;
+        }
+
+        async function updateMonsterStatsBadge(char, containerId) {
+            const container = document.getElementById(containerId);
+            if (!container) return;
+
+            if (!char || !/^[\u4e00-\u9fa5]$/.test(char)) {
+                container.innerHTML = `
+                    <div style="width: calc(13em + 2.5rem);" class="bg-slate-100/90 border border-slate-300 text-slate-700 px-3 py-1 rounded-full text-xs sm:text-sm font-black flex items-center justify-center gap-1.5 shadow-2xs whitespace-nowrap">
+                        <span>?部</span>
+                        <span class="text-slate-300">｜</span>
+                        <span>?系</span>
+                        <span class="text-slate-300">｜</span>
+                        <span class="text-rose-600">⚔️?</span>
+                    </div>
+                `;
+                return;
+            }
+
+            if (!MOE_DICT_MAP[char]) {
+                await ensureCharFullMetadata([char]);
+            }
+
+            const stats = getMonsterStats(char);
+            const atkDisplay = stats.atkText === '--' ? '?' : stats.atkText;
+            container.innerHTML = `
+                <div style="width: calc(13em + 2.5rem);" class="${stats.badgeClass} border px-3 py-1 rounded-full text-xs sm:text-sm font-black flex items-center justify-center gap-1.5 shadow-2xs whitespace-nowrap">
+                    <span>${stats.radical}部</span>
+                    <span class="opacity-40">｜</span>
+                    <span>${stats.attrIcon}${stats.attrName}系</span>
+                    <span class="opacity-40">｜</span>
+                    <span class="text-rose-600">⚔️${atkDisplay}</span>
+                </div>
+            `;
+        }
+
+        window.addEventListener('resize', () => {
+            resizeCanvas();
+        });
+
+        window.addEventListener('DOMContentLoaded', () => {
+            // 啟動 LouieLucas STUDIO 過場載入畫面（固定 3 秒由下往上填滿頂端樹芽後平滑退場）
+            const splashEl = document.getElementById('studio-splash-screen');
+            const fillRect = document.getElementById('logo-fill-rect');
+            const logoStage = document.getElementById('logo-stage');
+            const progressLabel = document.getElementById('loading-progress-label');
+            const isPaymentReturn = new URLSearchParams(window.location.search).get('pay_status') === 'success';
+
+            if (splashEl && fillRect) {
+                const SPLASH_DURATION_MS = 3000;
+                const startTime = performance.now();
+                const bottomY = 322;
+                const topY = 26;
+
+                function stepSplash(now) {
+                    const elapsed = now - startTime;
+                    const rawProgress = Math.min(1, elapsed / SPLASH_DURATION_MS);
+                    const currentY = bottomY - (bottomY - topY) * rawProgress;
+                    fillRect.setAttribute('y', currentY.toFixed(2));
+
+                    if (progressLabel) {
+                        const pct = Math.min(100, Math.round(rawProgress * 100));
+                        progressLabel.innerText = pct < 100 ? `LOADING... ${pct}%` : 'READY!';
+                    }
+
+                    if (rawProgress < 1) {
+                        requestAnimationFrame(stepSplash);
+                    } else {
+                        fillRect.setAttribute('y', '0');
+                        if (logoStage) logoStage.classList.add('logo-bloom-complete');
+
+                        setTimeout(() => {
+                            splashEl.classList.add('opacity-0', 'pointer-events-none');
+                            // 載入畫面退場時預設開啟遊戲說明視窗（付款完成導回時則優先顯示開通提示）
+                            if (!isPaymentReturn) {
+                                openGameGuide();
+                            }
+                            setTimeout(() => {
+                                splashEl.remove();
+                            }, 500);
+                        }, 350);
+                    }
+                }
+
+                requestAnimationFrame(stepSplash);
+            } else if (!isPaymentReturn) {
+                openGameGuide();
+            }
+
+            canvas = document.getElementById('user-canvas');
+            if (canvas) {
+                ctx = canvas.getContext('2d');
+                resizeCanvas();
+                initDrawingListeners();
+            }
+            const inputEl = document.getElementById('char-input');
+            if (inputEl) inputEl.value = currentChar;
+            loadCharacter(currentChar);
+            if (window.checkPaymentReturnBanner) window.checkPaymentReturnBanner();
+            if (window.initAuth) window.initAuth();
+        });
+    </script>
+</body>
+</html>
